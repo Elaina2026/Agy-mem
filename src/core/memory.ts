@@ -1,0 +1,989 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { IGNORE_DIRS } from './codegraph.js';
+import { openDb, pruneOldEvents, sanitizeFtsQuery } from './db.js';
+import {
+  cosineSimilarity,
+  embedText,
+  getEmbeddingsByIds,
+  isExternalEmbedConfigured,
+  stripAccents,
+  trigramSimilarity,
+} from './embeddings.js';
+import {
+  detectGitBranch,
+  estimateTokens,
+  normalizeRelPath,
+  resolveGlobalStoragePaths,
+} from './paths.js';
+import { redactSecrets } from './redact.js';
+import {
+  appendSessionNote,
+  computeMemoryRelPath,
+  ensureVaultStructure,
+  MemoryRecord,
+  MemoryStatus,
+  MemoryType,
+  rebuildHomeMoc,
+  sha256,
+  upsertMemoryInDb,
+  writeMemoryNote,
+} from './vault.js';
+
+export interface RememberInput {
+  id?: string;
+  title: string;
+  type: MemoryType;
+  body: string;
+  importance?: number;
+  tags?: string[];
+  files?: string[];
+  symbols?: string[];
+  links?: string[];
+  supersedes?: string;
+  session_id?: string;
+  branch?: string | null;
+  dedupe?: 'warn' | 'update';
+}
+
+export interface DuplicateCandidate {
+  id: string;
+  title: string;
+  similarity: number;
+  md_path: string;
+}
+
+export type RememberResult = MemoryRecord & {
+  possibleDuplicates?: DuplicateCandidate[];
+  redactedCount?: number;
+};
+
+export interface RecallInput {
+  query?: string;
+  type?: MemoryType;
+  tags?: string[];
+  file?: string;
+  symbol?: string;
+  branch?: string;
+  status?: MemoryStatus;
+  limit?: number;
+  maxTokens?: number;
+  mode?: 'compact' | 'full';
+}
+
+export interface RecallResultItem {
+  id: string;
+  title: string;
+  type: MemoryType;
+  importance: number;
+  status: MemoryStatus;
+  score: number;
+  md_path: string;
+  tags: string[];
+  files: string[];
+  symbols: string[];
+  body: string;
+  updated_at: string;
+}
+
+export interface CheckpointInput {
+  session_id?: string;
+  goal: string;
+  current_state: string;
+  completed?: string[];
+  next_steps?: string[];
+  blockers?: string[];
+  active_files?: string[];
+}
+
+export interface ForgetInput {
+  id: string;
+  status?: 'archived' | 'resolved' | 'superseded';
+  deleteFile?: boolean;
+}
+
+const HALF_LIFE_DAYS: Record<MemoryType, number> = {
+  pin: 90,
+  architecture: 90,
+  decision: 90,
+  bug: 45,
+  lesson: 45,
+  task: 14,
+  session: 7,
+};
+
+function generateMemoryId(): string {
+  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const rand = crypto.randomBytes(3).toString('hex');
+  return `mem_${datePart}_${rand}`;
+}
+
+interface RawMemoryRow {
+  id: string;
+  title: string;
+  type: MemoryType;
+  body: string;
+  importance: number;
+  status: MemoryStatus;
+  tags_json: string;
+  files_json: string;
+  symbols_json: string;
+  links_json: string;
+  supersedes: string | null;
+  session_id: string | null;
+  branch?: string | null;
+  md_path: string;
+  content_hash: string;
+  access_count: number;
+  created_at: string;
+  updated_at: string;
+  last_accessed_at: string;
+}
+
+function rowToRecord(row: RawMemoryRow): MemoryRecord {
+  return {
+    id: row.id,
+    title: row.title,
+    type: row.type,
+    body: row.body,
+    importance: row.importance,
+    status: row.status,
+    tags: JSON.parse(row.tags_json || '[]'),
+    files: JSON.parse(row.files_json || '[]'),
+    symbols: JSON.parse(row.symbols_json || '[]'),
+    links: JSON.parse(row.links_json || '[]'),
+    supersedes: row.supersedes,
+    session_id: row.session_id,
+    branch: row.branch ?? null,
+    md_path: row.md_path,
+    content_hash: row.content_hash,
+    access_count: row.access_count,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    last_accessed_at: row.last_accessed_at,
+  };
+}
+
+function titleTokenJaccard(a: string, b: string): number {
+  const tokA = new Set(stripAccents(a).split(/[^a-z0-9]+/).filter((t) => t.length >= 2));
+  const tokB = new Set(stripAccents(b).split(/[^a-z0-9]+/).filter((t) => t.length >= 2));
+  if (tokA.size === 0 || tokB.size === 0) return 0;
+  let inter = 0;
+  for (const t of tokA) if (tokB.has(t)) inter++;
+  const union = tokA.size + tokB.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+
+export function remember(
+  workspace: string,
+  db: DatabaseSync,
+  vaultDir: string,
+  input: RememberInput,
+): RememberResult {
+  ensureVaultStructure(vaultDir);
+  const now = new Date().toISOString();
+  const titleRedacted = redactSecrets(input.title.trim());
+  const bodyRedacted = redactSecrets(input.body.trim());
+  const redactedCount = titleRedacted.redactedCount + bodyRedacted.redactedCount;
+  const cleanTitle = titleRedacted.text;
+  const cleanBody = bodyRedacted.text;
+
+  let id = (input.id && input.id.trim()) || '';
+  let possibleDuplicates: DuplicateCandidate[] | undefined;
+
+  if (!id && !input.supersedes) {
+    const candidates = db
+      .prepare("SELECT id, title, md_path FROM memories WHERE status = 'active' AND type = ? ORDER BY updated_at DESC LIMIT 100")
+      .all(input.type) as Array<{ id: string; title: string; md_path: string }>;
+    const matches: DuplicateCandidate[] = [];
+    for (const c of candidates) {
+      const sim = Math.max(
+        titleTokenJaccard(cleanTitle, c.title),
+        trigramSimilarity(cleanTitle, c.title),
+      );
+      if (sim >= 0.72) {
+        matches.push({
+          id: c.id,
+          title: c.title,
+          similarity: Number(sim.toFixed(2)),
+          md_path: c.md_path,
+        });
+      }
+    }
+    matches.sort((a, b) => b.similarity - a.similarity);
+    if (matches.length > 0) {
+      if (input.dedupe === 'update') {
+        id = matches[0].id;
+      } else {
+        possibleDuplicates = matches.slice(0, 3);
+      }
+    }
+  }
+
+  if (!id) {
+    id = generateMemoryId();
+  }
+
+  const existingRow = db
+    .prepare('SELECT * FROM memories WHERE id = ?')
+    .get(id) as RawMemoryRow | undefined;
+
+  const importance = Math.max(1, Math.min(5, Math.round(input.importance ?? (input.type === 'pin' ? 5 : 3))));
+  const tags = Array.from(new Set((input.tags ?? []).map((t) => t.replace(/^#/, '').trim()).filter(Boolean)));
+  const files = Array.from(new Set((input.files ?? []).map(normalizeRelPath).filter(Boolean)));
+  const symbols = Array.from(new Set((input.symbols ?? []).map((s) => s.trim()).filter(Boolean)));
+  const links = Array.from(new Set((input.links ?? []).map((l) => l.trim()).filter(Boolean)));
+  const branch = input.branch !== undefined ? input.branch : detectGitBranch(workspace);
+
+  const record: MemoryRecord = {
+    id,
+    title: cleanTitle,
+    type: input.type,
+    body: cleanBody,
+    importance,
+    status: 'active',
+    tags,
+    files,
+    symbols,
+    links,
+    supersedes: input.supersedes?.trim() || null,
+    session_id: input.session_id?.trim() || null,
+    branch,
+    md_path: existingRow?.md_path || '',
+    content_hash: '',
+    access_count: existingRow?.access_count ?? 0,
+    created_at: existingRow?.created_at ?? now,
+    updated_at: now,
+    last_accessed_at: now,
+  };
+
+  record.md_path = computeMemoryRelPath(record);
+  const relPath = writeMemoryNote(vaultDir, record);
+  const absPath = path.join(vaultDir, relPath);
+  const stat = fs.statSync(absPath);
+  record.md_path = relPath;
+  record.content_hash = sha256(fs.readFileSync(absPath, 'utf8'));
+  record.file_mtime_ms = Math.trunc(stat.mtimeMs);
+  record.file_size = stat.size;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    upsertMemoryInDb(db, record);
+
+    if (record.supersedes) {
+      const oldRow = db
+        .prepare('SELECT * FROM memories WHERE id = ?')
+        .get(record.supersedes) as RawMemoryRow | undefined;
+      if (oldRow) {
+        const oldRec = rowToRecord(oldRow);
+        oldRec.status = 'superseded';
+        oldRec.updated_at = now;
+        const oldRel = writeMemoryNote(vaultDir, oldRec);
+        const oldAbs = path.join(vaultDir, oldRel);
+        const oldStat = fs.statSync(oldAbs);
+        oldRec.content_hash = sha256(fs.readFileSync(oldAbs, 'utf8'));
+        oldRec.file_mtime_ms = Math.trunc(oldStat.mtimeMs);
+        oldRec.file_size = oldStat.size;
+        upsertMemoryInDb(db, oldRec);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  rebuildHomeMoc(vaultDir, db);
+  return {
+    ...record,
+    ...(possibleDuplicates ? { possibleDuplicates } : {}),
+    ...(redactedCount > 0 ? { redactedCount } : {}),
+  };
+}
+
+function scoreRecallCandidates(
+  workspace: string,
+  db: DatabaseSync,
+  input: RecallInput,
+  queryEmbedding?: number[] | null,
+): { items: RecallResultItem[]; totalTokens: number } {
+  const status = input.status ?? 'active';
+  const limit = Math.max(1, Math.min(50, input.limit ?? 10));
+  const maxTokens = Math.max(100, input.maxTokens ?? 800);
+
+  const ftsScores = new Map<string, number>();
+  const ftsQuery = input.query ? sanitizeFtsQuery(input.query) : '';
+  if (ftsQuery) {
+    try {
+      const ftsRows = db
+        .prepare('SELECT id, bm25(memories_fts) AS rank FROM memories_fts WHERE memories_fts MATCH ? LIMIT 60')
+        .all(ftsQuery) as Array<{ id: string; rank: number }>;
+      for (const r of ftsRows) {
+        ftsScores.set(r.id, Math.max(0.5, -r.rank));
+      }
+    } catch {
+      // Fallback gracefully if FTS5 rejects an edge-case query
+    }
+  }
+
+  const normFile = input.file ? normalizeRelPath(input.file) : '';
+  const neighborFiles = new Set<string>();
+  if (normFile) {
+    const outRows = db
+      .prepare('SELECT target_file FROM code_edges WHERE source_file = ?')
+      .all(normFile) as Array<{ target_file: string }>;
+    const inRows = db
+      .prepare('SELECT source_file FROM code_edges WHERE target_file = ?')
+      .all(normFile) as Array<{ source_file: string }>;
+    for (const r of outRows) neighborFiles.add(r.target_file);
+    for (const r of inRows) neighborFiles.add(r.source_file);
+  }
+
+  const candidateIds = new Set<string>(ftsScores.keys());
+
+  const pinRows = db
+    .prepare("SELECT id FROM memories WHERE status = ? AND type = 'pin' ORDER BY importance DESC, updated_at DESC LIMIT 20")
+    .all(status) as Array<{ id: string }>;
+  for (const r of pinRows) candidateIds.add(r.id);
+
+  const edgeTargets: string[] = [];
+  if (normFile) edgeTargets.push(normFile, ...neighborFiles);
+  if (input.symbol) edgeTargets.push(input.symbol);
+  if (edgeTargets.length > 0) {
+    const placeholders = edgeTargets.map(() => '?').join(', ');
+    const edgeRows = db
+      .prepare(`SELECT DISTINCT source_id FROM edges WHERE target_id IN (${placeholders}) LIMIT 60`)
+      .all(...edgeTargets) as Array<{ source_id: string }>;
+    for (const r of edgeRows) candidateIds.add(r.source_id);
+  }
+
+  let fallbackSql = 'SELECT id FROM memories WHERE status = ?';
+  const fallbackParams: Array<string | number> = [status];
+  if (input.type) {
+    fallbackSql += ' AND type = ?';
+    fallbackParams.push(input.type);
+  }
+  fallbackSql += ' ORDER BY importance DESC, updated_at DESC LIMIT 120';
+  const fallbackRows = db.prepare(fallbackSql).all(...fallbackParams) as Array<{ id: string }>;
+  for (const r of fallbackRows) candidateIds.add(r.id);
+
+  if (candidateIds.size === 0) {
+    return { items: [], totalTokens: 0 };
+  }
+
+  const idList = Array.from(candidateIds);
+  const idPlaceholders = idList.map(() => '?').join(', ');
+  let sql = `SELECT * FROM memories WHERE status = ? AND id IN (${idPlaceholders})`;
+  const params: Array<string | number> = [status, ...idList];
+  if (input.type) {
+    sql += ' AND type = ?';
+    params.push(input.type);
+  }
+
+  const allRows = db.prepare(sql).all(...params) as unknown as RawMemoryRow[];
+  const embMap =
+    queryEmbedding && queryEmbedding.length > 0
+      ? getEmbeddingsByIds(db, idList)
+      : new Map<string, number[]>();
+
+  const nowMs = Date.now();
+  const filterTags = new Set((input.tags ?? []).map((t) => t.replace(/^#/, '').toLowerCase()));
+  const qNoAccent = input.query ? stripAccents(input.query).trim() : '';
+  const activeBranch = input.branch ?? detectGitBranch(workspace);
+  const mode = input.mode ?? 'full';
+
+  const scored: Array<{ rec: MemoryRecord; score: number }> = [];
+  for (const row of allRows) {
+    const rec = rowToRecord(row);
+
+    if (filterTags.size > 0) {
+      const recTags = new Set(rec.tags.map((t) => t.toLowerCase()));
+      const hasAny = Array.from(filterTags).some((t) => recTags.has(t));
+      if (!hasAny) continue;
+    }
+
+    const fts = ftsScores.get(rec.id) ?? 0;
+    const textCombined = `${rec.title} ${rec.body}`;
+    const triSim = input.query ? trigramSimilarity(input.query, textCombined) : 0;
+    const vec = embMap.get(rec.id);
+    const cosSim =
+      queryEmbedding && vec ? Math.max(0, cosineSimilarity(queryEmbedding, vec)) : 0;
+
+    if (ftsQuery && fts === 0 && !normFile && !input.symbol) {
+      const noAccentMatch =
+        qNoAccent.length >= 2 && stripAccents(textCombined).includes(qNoAccent);
+      if (!noAccentMatch && triSim < 0.14 && cosSim < 0.45) {
+        continue;
+      }
+    }
+
+    let graphBoost = 0;
+    if (normFile) {
+      if (rec.files.some((f) => f === normFile || f.endsWith(normFile))) {
+        graphBoost += 5.0;
+      } else if (rec.files.some((f) => neighborFiles.has(f))) {
+        graphBoost += 2.2;
+      }
+    }
+    if (input.symbol && rec.symbols.includes(input.symbol)) {
+      graphBoost += 4.0;
+    }
+
+    const branchBoost = activeBranch && rec.branch === activeBranch ? 2.5 : 0;
+    const ageDays = Math.max(0, (nowMs - Date.parse(rec.updated_at)) / 86_400_000);
+    const halfLife = HALF_LIFE_DAYS[rec.type] ?? 30;
+    const recency = Math.exp(-ageDays / halfLife) * 2.0;
+    const reinforcement = Math.log1p(rec.access_count) * 0.6;
+    const pinBoost = rec.type === 'pin' ? 10.0 : 0;
+    const score =
+      fts * 2.5 +
+      triSim * 2.0 +
+      cosSim * 6.0 +
+      graphBoost +
+      branchBoost +
+      rec.importance * 1.5 +
+      recency +
+      reinforcement +
+      pinBoost;
+
+    scored.push({ rec, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+
+  const items: RecallResultItem[] = [];
+  let totalTokens = 0;
+  const nowIso = new Date().toISOString();
+  const touchStmt = db.prepare(
+    'UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?',
+  );
+
+  for (const entry of scored) {
+    if (items.length >= limit) break;
+    const { rec, score } = entry;
+    const outBody =
+      mode === 'compact'
+        ? rec.body.replace(/\s+/g, ' ').trim().slice(0, 110)
+        : rec.body;
+    const approx = estimateTokens(`${rec.title}\n${outBody}\n${rec.files.join(' ')}`);
+    if (items.length > 0 && totalTokens + approx > maxTokens) {
+      continue;
+    }
+    totalTokens += approx;
+    touchStmt.run(nowIso, rec.id);
+    items.push({
+      id: rec.id,
+      title: rec.title,
+      type: rec.type,
+      importance: rec.importance,
+      status: rec.status,
+      score: Number(score.toFixed(2)),
+      md_path: rec.md_path,
+      tags: rec.tags,
+      files: rec.files,
+      symbols: rec.symbols,
+      body: outBody,
+      updated_at: rec.updated_at,
+    });
+  }
+
+  return { items, totalTokens };
+}
+
+export function getMemoriesByIds(db: DatabaseSync, ids: string[]): MemoryRecord[] {
+  const cleanIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean))).slice(0, 25);
+  if (cleanIds.length === 0) return [];
+  const placeholders = cleanIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(`SELECT * FROM memories WHERE id IN (${placeholders})`)
+    .all(...cleanIds) as unknown as RawMemoryRow[];
+
+  const nowIso = new Date().toISOString();
+  const touchStmt = db.prepare(
+    'UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?',
+  );
+  const byId = new Map<string, MemoryRecord>();
+  for (const r of rows) {
+    touchStmt.run(nowIso, r.id);
+    byId.set(r.id, rowToRecord(r));
+  }
+  return cleanIds.map((id) => byId.get(id)).filter((r): r is MemoryRecord => Boolean(r));
+}
+
+export function recall(
+  workspace: string,
+  db: DatabaseSync,
+  input: RecallInput,
+): { items: RecallResultItem[]; totalTokens: number } {
+  return scoreRecallCandidates(workspace, db, input, null);
+}
+
+export async function recallHybrid(
+  workspace: string,
+  db: DatabaseSync,
+  input: RecallInput,
+): Promise<{ items: RecallResultItem[]; totalTokens: number }> {
+  let queryVec: number[] | null = null;
+  if (input.query && isExternalEmbedConfigured()) {
+    const emb = await embedText(input.query);
+    if (emb) queryVec = emb.vector;
+  }
+  return scoreRecallCandidates(workspace, db, input, queryVec);
+}
+
+export function saveCheckpoint(
+  workspace: string,
+  db: DatabaseSync,
+  vaultDir: string,
+  input: CheckpointInput,
+): { id: string; session_note: string; flushed_events: number } {
+  ensureVaultStructure(vaultDir);
+  const now = new Date().toISOString();
+  const dateStr = now.slice(0, 10);
+  const id = `cp_${dateStr.replace(/-/g, '')}_${crypto.randomBytes(3).toString('hex')}`;
+  const sessionId = input.session_id?.trim() || 'default';
+  const branch = detectGitBranch(workspace);
+  const goal = redactSecrets(input.goal.trim()).text;
+  const currentState = redactSecrets(input.current_state.trim()).text;
+  const completed = (input.completed ?? []).map((x) => redactSecrets(x).text);
+  const nextSteps = (input.next_steps ?? []).map((x) => redactSecrets(x).text);
+  const blockers = (input.blockers ?? []).map((x) => redactSecrets(x).text);
+  const activeFiles = (input.active_files ?? []).map(normalizeRelPath).filter(Boolean);
+
+  db.prepare(`
+    INSERT INTO checkpoints (
+      id, session_id, branch, goal, current_state,
+      completed_json, next_steps_json, blockers_json, active_files_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    sessionId,
+    branch,
+    goal,
+    currentState,
+    JSON.stringify(completed),
+    JSON.stringify(nextSteps),
+    JSON.stringify(blockers),
+    JSON.stringify(activeFiles),
+    now,
+  );
+
+  const unflushed = db
+    .prepare('SELECT id, event_type, file_path, summary, created_at FROM events WHERE flushed = 0 ORDER BY id ASC LIMIT 30')
+    .all() as Array<{ id: number; event_type: string; file_path: string | null; summary: string; created_at: string }>;
+
+  if (unflushed.length > 0) {
+    const markStmt = db.prepare('UPDATE events SET flushed = 1 WHERE id = ?');
+    for (const ev of unflushed) markStmt.run(ev.id);
+  }
+
+  const blockLines = [
+    `## Checkpoint \`${id}\` (${now})`,
+    `- **Goal**: ${input.goal.trim()}`,
+    `- **Current State**: ${input.current_state.trim()}`,
+    ...(completed.length > 0 ? [`- **Completed**: ${completed.join('; ')}`] : []),
+    ...(nextSteps.length > 0 ? [`- **Next Steps**: ${nextSteps.join('; ')}`] : []),
+    ...(blockers.length > 0 ? [`- **Blockers**: ${blockers.join('; ')}`] : []),
+    ...(activeFiles.length > 0 ? [`- **Active Files**: ${activeFiles.map((f) => `\`${f}\``).join(', ')}`] : []),
+    ...(unflushed.length > 0
+      ? [
+          `- **Session Activity (${unflushed.length} events)**:`,
+          ...unflushed.slice(-8).map((e) => `  - [${e.event_type}] ${e.summary}`),
+        ]
+      : []),
+  ];
+
+  const sessionNote = appendSessionNote(vaultDir, dateStr, blockLines.join('\n'));
+  pruneOldEvents(db, 30);
+  rebuildHomeMoc(vaultDir, db);
+  return { id, session_note: sessionNote, flushed_events: unflushed.length };
+}
+
+export function forgetMemory(
+  _workspace: string,
+  db: DatabaseSync,
+  vaultDir: string,
+  input: ForgetInput,
+): { id: string; status: string; deletedFile: boolean } {
+  const row = db
+    .prepare('SELECT * FROM memories WHERE id = ?')
+    .get(input.id) as RawMemoryRow | undefined;
+  if (!row) {
+    throw new Error(`Memory not found: ${input.id}`);
+  }
+  const rec = rowToRecord(row);
+  const newStatus = input.status ?? 'archived';
+  const absPath = path.join(vaultDir, rec.md_path);
+  let deletedFile = false;
+
+  if (input.deleteFile) {
+    if (fs.existsSync(absPath)) {
+      fs.unlinkSync(absPath);
+      deletedFile = true;
+    }
+    db.prepare('DELETE FROM memories WHERE id = ?').run(rec.id);
+    db.prepare('DELETE FROM memories_fts WHERE id = ?').run(rec.id);
+    db.prepare('DELETE FROM edges WHERE source_id = ?').run(rec.id);
+  } else {
+    rec.status = newStatus;
+    rec.updated_at = new Date().toISOString();
+    const rel = writeMemoryNote(vaultDir, rec);
+    const updatedAbs = path.join(vaultDir, rel);
+    const updatedStat = fs.statSync(updatedAbs);
+    rec.content_hash = sha256(fs.readFileSync(updatedAbs, 'utf8'));
+    rec.file_mtime_ms = Math.trunc(updatedStat.mtimeMs);
+    rec.file_size = updatedStat.size;
+    upsertMemoryInDb(db, rec);
+  }
+
+  rebuildHomeMoc(vaultDir, db);
+  return { id: rec.id, status: newStatus, deletedFile };
+}
+
+function describeDir(dirPath: string): string {
+  try {
+    const readmePath = path.join(dirPath, 'README.md');
+    if (fs.existsSync(readmePath)) {
+      const raw = fs.readFileSync(readmePath, 'utf8');
+      const lines = raw.split(/\r?\n/);
+      let inCodeFence = false;
+      let firstHeading = '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('```')) {
+          inCodeFence = !inCodeFence;
+          continue;
+        }
+        if (inCodeFence || !trimmed) continue;
+        if (trimmed.startsWith('#')) {
+          if (!firstHeading) firstHeading = trimmed.replace(/^#+\s*/, '').trim();
+          continue;
+        }
+        if (trimmed.startsWith('![') || trimmed.startsWith('[!') || trimmed.startsWith('<')) continue;
+        return trimmed.slice(0, 140);
+      }
+      if (firstHeading) return firstHeading.slice(0, 140);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const pkgPath = path.join(dirPath, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { description?: string };
+      if (typeof pkg.description === 'string' && pkg.description.trim()) {
+        return pkg.description.trim().slice(0, 140);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const pyPath = path.join(dirPath, 'pyproject.toml');
+    if (fs.existsSync(pyPath)) {
+      const raw = fs.readFileSync(pyPath, 'utf8');
+      const m = raw.match(/^\s*description\s*=\s*["']([^"']+)["']/m);
+      if (m && m[1].trim()) return m[1].trim().slice(0, 140);
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function buildProjectMap(workspace: string, db: DatabaseSync): string[] {
+  const rows = db
+    .prepare('SELECT path, language, loc FROM code_files')
+    .all() as Array<{ path: string; language: string; loc: number }>;
+
+  interface GroupStats {
+    count: number;
+    langs: Set<string>;
+    loc: number;
+  }
+
+  const groups = new Map<string, GroupStats>();
+  if (rows.length > 0) {
+    for (const r of rows) {
+      const parts = r.path.split('/');
+      const key = parts.length > 1 ? parts[0] : '(root)';
+      let g = groups.get(key);
+      if (!g) {
+        g = { count: 0, langs: new Set(), loc: 0 };
+        groups.set(key, g);
+      }
+      g.count++;
+      g.langs.add(r.language);
+      g.loc += r.loc;
+    }
+  } else {
+    try {
+      const entries = fs.readdirSync(workspace, { withFileTypes: true });
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith('.') || IGNORE_DIRS.has(e.name)) continue;
+        groups.set(e.name, { count: 0, langs: new Set(), loc: 0 });
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  const sorted = Array.from(groups.entries())
+    .sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]))
+    .slice(0, 8);
+
+  return sorted.map(([name, g]) => {
+    const targetDir = name === '(root)' ? workspace : path.join(workspace, name);
+    const desc = describeDir(targetDir);
+    const label = name === '(root)' ? '(root)' : `${name}/`;
+    const stats =
+      g.count > 0
+        ? ` (${g.count} files, ${Array.from(g.langs).join('/')}, ${g.loc} LOC)`
+        : '';
+    return `- \`${label}\`${desc ? ` — ${desc}` : ''}${stats}`;
+  });
+}
+
+export function buildBootBriefing(
+  workspace: string,
+  db: DatabaseSync,
+  vaultDir: string,
+  options?: { goal?: string; files?: string[]; maxTokens?: number },
+): string {
+  const maxTokens = options?.maxTokens ?? 750;
+  const memCount = (db.prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'active'").get() as { c: number }).c;
+  const codeFileCount = (db.prepare('SELECT COUNT(*) AS c FROM code_files').get() as { c: number }).c;
+  const codeSymCount = (db.prepare('SELECT COUNT(*) AS c FROM code_symbols').get() as { c: number }).c;
+
+  const activeBranch = detectGitBranch(workspace);
+  const lines: string[] = [
+    `# Agy-mem Briefing (${path.basename(workspace)})`,
+    `Workspace: ${workspace} (pass as \`workspace\` to agymem_* tools)`,
+    `Vault: \`${vaultDir}\` | Active Memories: ${memCount} | CodeGraph: ${codeFileCount} files, ${codeSymCount} symbols${activeBranch ? ` | Branch: \`${activeBranch}\`` : ''}`,
+  ];
+
+  const overviews = db
+    .prepare(
+      "SELECT id, title, body FROM memories WHERE type = 'architecture' AND status = 'active' AND tags_json LIKE '%\"overview\"%' ORDER BY importance DESC, updated_at DESC LIMIT 2",
+    )
+    .all() as Array<{ id: string; title: string; body: string }>;
+  const overviewIds = new Set(overviews.map((o) => o.id));
+  if (overviews.length > 0) {
+    lines.push('', '## Project Overview');
+    for (const ov of overviews) {
+      lines.push(`- **${ov.title}** (\`${ov.id}\`): ${ov.body.replace(/\s+/g, ' ').slice(0, 500)}`);
+    }
+  }
+
+  const projectMapLines = buildProjectMap(workspace, db);
+  if (projectMapLines.length > 0) {
+    lines.push('', '## Project Map', ...projectMapLines);
+  }
+
+  const pins = db
+    .prepare("SELECT id, title, body FROM memories WHERE type = 'pin' AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 6")
+    .all() as Array<{ id: string; title: string; body: string }>;
+
+  if (pins.length > 0) {
+    lines.push('', '## Pinned Invariants');
+    for (const p of pins) {
+      lines.push(`- **${p.title}** (\`${p.id}\`): ${p.body.replace(/\s+/g, ' ').slice(0, 180)}`);
+    }
+  }
+
+  const globalPaths = resolveGlobalStoragePaths();
+  if (globalPaths && fs.existsSync(globalPaths.dbPath)) {
+    try {
+      const gDb = openDb(globalPaths.dbPath);
+      try {
+        const gPins = gDb
+          .prepare("SELECT id, title, body FROM memories WHERE type = 'pin' AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 4")
+          .all() as Array<{ id: string; title: string; body: string }>;
+        if (gPins.length > 0) {
+          lines.push('', '## Global Pinned Rules');
+          for (const gp of gPins) {
+            lines.push(`- **${gp.title}** (\`${gp.id}\`): ${gp.body.replace(/\s+/g, ' ').slice(0, 180)}`);
+          }
+        }
+      } finally {
+        gDb.close();
+      }
+    } catch {
+      // Non-fatal if global DB is unreadable
+    }
+  }
+
+  const checkpoints = db
+    .prepare('SELECT id, branch, goal, current_state, next_steps_json, blockers_json, active_files_json, created_at FROM checkpoints ORDER BY created_at DESC LIMIT 8')
+    .all() as Array<{
+      id: string;
+      branch: string | null;
+      goal: string;
+      current_state: string;
+      next_steps_json: string;
+      blockers_json: string;
+      active_files_json: string;
+      created_at: string;
+    }>;
+
+  const cp =
+    (activeBranch ? checkpoints.find((c) => c.branch === activeBranch) : undefined) ||
+    checkpoints[0];
+  if (cp) {
+    const nextSteps = JSON.parse(cp.next_steps_json || '[]') as string[];
+    const blockers = JSON.parse(cp.blockers_json || '[]') as string[];
+    const activeFiles = JSON.parse(cp.active_files_json || '[]') as string[];
+    const isAuto = cp.current_state.startsWith('[auto]');
+    const branchLabel = cp.branch ? `, branch: ${cp.branch}` : '';
+    lines.push('', `## Latest Checkpoint${isAuto ? ' (auto)' : ''} (\`${cp.id}\`, ${cp.created_at}${branchLabel})`);
+    lines.push(`- Goal: ${cp.goal}`);
+    lines.push(`- State: ${cp.current_state}`);
+    if (nextSteps.length > 0) lines.push(`- Next: ${nextSteps.join(' | ')}`);
+    if (blockers.length > 0) lines.push(`- Blockers: ${blockers.join(' | ')}`);
+    if (activeFiles.length > 0) lines.push(`- Active Files: ${activeFiles.join(', ')}`);
+  }
+
+  const otherCps = checkpoints.filter((c) => c.id !== cp?.id);
+  if (otherCps.length > 0) {
+    lines.push('', '## Recent Sessions');
+    for (const prev of otherCps.slice(0, 2)) {
+      const dateOnly = prev.created_at.slice(0, 10);
+      lines.push(`- ${dateOnly} ${prev.goal.replace(/\s+/g, ' ').slice(0, 120)}`);
+    }
+  }
+
+  const tasks = db
+    .prepare("SELECT id, title, importance FROM memories WHERE type = 'task' AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 5")
+    .all() as Array<{ id: string; title: string; importance: number }>;
+  if (tasks.length > 0) {
+    lines.push('', '## Open Tasks');
+    for (const t of tasks) {
+      lines.push(`- [P${t.importance}] ${t.title} (\`${t.id}\`)`);
+    }
+  }
+
+  const currentUsed = estimateTokens(lines.join('\n'));
+  const remaining = Math.max(150, maxTokens - currentUsed);
+  const contextual = recall(workspace, db, {
+    query: options?.goal,
+    file: options?.files?.[0],
+    limit: 6,
+    maxTokens: remaining,
+  });
+
+  const alreadyPinned = new Set(pins.map((p) => p.id));
+  const extra = contextual.items.filter(
+    (i) => !alreadyPinned.has(i.id) && !overviewIds.has(i.id) && i.type !== 'task' && i.type !== 'session',
+  );
+  if (extra.length > 0) {
+    lines.push('', '## Relevant Context');
+    for (const item of extra.slice(0, 5)) {
+      lines.push(
+        `- [${item.type}] **${item.title}** (\`${item.id}\`): ${item.body.replace(/\s+/g, ' ').slice(0, 160)}`,
+      );
+    }
+  }
+
+  const events = db
+    .prepare('SELECT event_type, summary FROM events WHERE flushed = 0 ORDER BY id DESC LIMIT 5')
+    .all() as Array<{ event_type: string; summary: string }>;
+  if (events.length > 0) {
+    lines.push('', '## Recent Unflushed Activity');
+    for (const ev of events.reverse()) {
+      lines.push(`- [${ev.event_type}] ${ev.summary}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function getIsoWeekLabel(date = new Date()): string {
+  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export function consolidateMemory(
+  workspace: string,
+  db: DatabaseSync,
+  vaultDir: string,
+  options?: { days?: number; archiveOlderThanDays?: number },
+): {
+  summaryId: string;
+  md_path: string;
+  checkpointsIncluded: number;
+  archivedSessions: number;
+} {
+  const days = Math.max(1, options?.days ?? 7);
+  const archiveDays = Math.max(1, options?.archiveOlderThanDays ?? 14);
+  const cutoffIso = new Date(Date.now() - days * 86_400_000).toISOString();
+  const archiveCutoffIso = new Date(Date.now() - archiveDays * 86_400_000).toISOString();
+
+  const cps = db
+    .prepare(
+      'SELECT id, goal, current_state, active_files_json, created_at FROM checkpoints WHERE created_at >= ? ORDER BY created_at ASC LIMIT 60',
+    )
+    .all(cutoffIso) as Array<{
+      id: string;
+      goal: string;
+      current_state: string;
+      active_files_json: string;
+      created_at: string;
+    }>;
+
+  const activeFilesSet = new Set<string>();
+  const cpLines: string[] = [];
+  for (const cp of cps) {
+    const files = JSON.parse(cp.active_files_json || '[]') as string[];
+    for (const f of files) activeFilesSet.add(f);
+    cpLines.push(`- **${cp.created_at.slice(0, 10)}** \`${cp.id}\`: ${cp.goal} — *${cp.current_state}*`);
+  }
+
+  const weekLabel = getIsoWeekLabel();
+  const summaryId = `weekly_${weekLabel.replace('-', '_')}`;
+  const body = [
+    `Weekly consolidation covering the last ${days} day(s) (${cps.length} checkpoint(s)).`,
+    '',
+    '### Checkpoints',
+    ...(cpLines.length > 0 ? cpLines : ['- *(no checkpoints in range)*']),
+  ].join('\n');
+
+  const saved = remember(workspace, db, vaultDir, {
+    id: summaryId,
+    title: `Weekly Summary ${weekLabel}`,
+    type: 'session',
+    body,
+    importance: 4,
+    tags: ['weekly-summary'],
+    files: Array.from(activeFilesSet).slice(0, 20),
+  });
+
+  const oldSessions = db
+    .prepare(
+      "SELECT id FROM memories WHERE type = 'session' AND status = 'active' AND id != ? AND tags_json NOT LIKE '%\"weekly-summary\"%' AND updated_at < ?",
+    )
+    .all(summaryId, archiveCutoffIso) as Array<{ id: string }>;
+
+  let archivedSessions = 0;
+  for (const s of oldSessions) {
+    try {
+      forgetMemory(workspace, db, vaultDir, { id: s.id, status: 'archived' });
+      archivedSessions++;
+    } catch {
+      // ignore
+    }
+  }
+
+  rebuildHomeMoc(vaultDir, db);
+  return {
+    summaryId,
+    md_path: saved.md_path,
+    checkpointsIncluded: cps.length,
+    archivedSessions,
+  };
+}

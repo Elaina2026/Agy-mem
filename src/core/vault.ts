@@ -1,0 +1,711 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { normalizeRelPath, slugify } from './paths.js';
+
+export type MemoryType =
+  | 'pin'
+  | 'session'
+  | 'decision'
+  | 'bug'
+  | 'architecture'
+  | 'task'
+  | 'lesson';
+
+export type MemoryStatus = 'active' | 'superseded' | 'resolved' | 'archived';
+
+export interface MemoryRecord {
+  id: string;
+  title: string;
+  type: MemoryType;
+  body: string;
+  importance: number;
+  status: MemoryStatus;
+  tags: string[];
+  files: string[];
+  symbols: string[];
+  links: string[];
+  supersedes: string | null;
+  session_id: string | null;
+  branch?: string | null;
+  md_path: string;
+  content_hash: string;
+  file_mtime_ms?: number;
+  file_size?: number;
+  access_count: number;
+  created_at: string;
+  updated_at: string;
+  last_accessed_at: string;
+}
+
+export interface VaultSyncResult {
+  added: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+}
+
+export const TYPE_TO_FOLDER: Record<MemoryType, string> = {
+  pin: '00-Pinned',
+  session: '01-Sessions',
+  decision: '02-Decisions',
+  bug: '03-Bugs-And-Fixes',
+  architecture: '04-Architecture',
+  task: '05-Tasks',
+  lesson: '07-Lessons',
+};
+
+const FOLDER_TO_TYPE: Record<string, MemoryType> = {
+  '00-Pinned': 'pin',
+  '01-Sessions': 'session',
+  '02-Decisions': 'decision',
+  '03-Bugs-And-Fixes': 'bug',
+  '04-Architecture': 'architecture',
+  '05-Tasks': 'task',
+  '07-Lessons': 'lesson',
+};
+
+const ALL_FOLDERS = [
+  '00-Pinned',
+  '01-Sessions',
+  '02-Decisions',
+  '03-Bugs-And-Fixes',
+  '04-Architecture',
+  '05-Tasks',
+  '06-CodeGraph',
+  '07-Lessons',
+];
+
+export function sha256(text: string): string {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
+}
+
+export function ensureVaultStructure(vaultDir: string): void {
+  fs.mkdirSync(vaultDir, { recursive: true });
+  for (const folder of ALL_FOLDERS) {
+    fs.mkdirSync(path.join(vaultDir, folder), { recursive: true });
+  }
+  const obsidianDir = path.join(vaultDir, '.obsidian');
+  fs.mkdirSync(obsidianDir, { recursive: true });
+  const graphJsonPath = path.join(obsidianDir, 'graph.json');
+  if (!fs.existsSync(graphJsonPath)) {
+    const graphConfig = {
+      'collapse-filter': false,
+      search: '',
+      showTags: true,
+      showAttachments: false,
+      hideUnresolved: false,
+      showOrphans: true,
+      'collapse-color-groups': false,
+      colorGroups: [
+        { query: 'tag:#pin', color: { a: 1, rgb: 15426619 } },
+        { query: 'tag:#decision', color: { a: 1, rgb: 5025616 } },
+        { query: 'tag:#bug', color: { a: 1, rgb: 15158332 } },
+        { query: 'tag:#architecture', color: { a: 1, rgb: 10181046 } },
+        { query: 'tag:#task', color: { a: 1, rgb: 15844367 } },
+        { query: 'tag:#session', color: { a: 1, rgb: 3447003 } },
+        { query: 'tag:#codegraph', color: { a: 1, rgb: 2067276 } },
+        { query: 'tag:#lesson', color: { a: 1, rgb: 1146986 } },
+      ],
+      showArrow: true,
+      textFadeMultiplier: 0,
+      nodeSizeMultiplier: 1.1,
+      lineSizeMultiplier: 1,
+      repelStrength: 10,
+      centerStrength: 0.5,
+      linkStrength: 1,
+      linkDistance: 250,
+    };
+    fs.writeFileSync(graphJsonPath, JSON.stringify(graphConfig, null, 2), 'utf8');
+  }
+}
+
+function yamlStr(val: string): string {
+  if (/[:#\[\]{}"'\n]|^\s|\s$/.test(val) || val === '') {
+    return JSON.stringify(val);
+  }
+  return val;
+}
+
+function yamlArray(items: string[]): string {
+  if (items.length === 0) return '[]';
+  return `[${items.map((x) => JSON.stringify(x)).join(', ')}]`;
+}
+
+export function computeMemoryRelPath(mem: Pick<MemoryRecord, 'id' | 'title' | 'type' | 'md_path'>): string {
+  if (mem.md_path && mem.md_path.trim()) {
+    return normalizeRelPath(mem.md_path);
+  }
+  const folder = TYPE_TO_FOLDER[mem.type] || '02-Decisions';
+  const slug = slugify(mem.title);
+  return `${folder}/${mem.id}-${slug}.md`;
+}
+
+export function serializeMemoryNote(mem: MemoryRecord): string {
+  const tags = Array.from(new Set(mem.tags.map((t) => t.replace(/^#/, '').trim()).filter(Boolean)));
+  const files = Array.from(new Set(mem.files.map(normalizeRelPath).filter(Boolean)));
+  const symbols = Array.from(new Set(mem.symbols.map((s) => s.trim()).filter(Boolean)));
+  const links = Array.from(new Set(mem.links.map((l) => l.trim()).filter(Boolean)));
+
+  const fmLines = [
+    '---',
+    `id: ${yamlStr(mem.id)}`,
+    `title: ${yamlStr(mem.title)}`,
+    `type: ${mem.type}`,
+    `importance: ${mem.importance}`,
+    `status: ${mem.status}`,
+    `tags: ${yamlArray(tags)}`,
+    `files: ${yamlArray(files)}`,
+    `symbols: ${yamlArray(symbols)}`,
+    `links: ${yamlArray(links)}`,
+    `supersedes: ${mem.supersedes ? yamlStr(mem.supersedes) : 'null'}`,
+    `session_id: ${mem.session_id ? yamlStr(mem.session_id) : 'null'}`,
+    `branch: ${mem.branch ? yamlStr(mem.branch) : 'null'}`,
+    `created_at: ${yamlStr(mem.created_at)}`,
+    `updated_at: ${yamlStr(mem.updated_at)}`,
+    '---',
+  ];
+
+  const contextLines: string[] = [];
+  const obsidianTags = [`#${mem.type}`, ...tags.map((t) => `#${t.replace(/\s+/g, '-')}`)];
+  contextLines.push(`Tags: ${Array.from(new Set(obsidianTags)).join(' ')}`);
+
+  if (files.length > 0) {
+    const codeLinks = files.map((f) => `\`${f}\` ([[code-${slugify(f)}]])`);
+    contextLines.push(`Files: ${codeLinks.join(', ')}`);
+  }
+  if (symbols.length > 0) {
+    contextLines.push(`Symbols: ${symbols.map((s) => `\`${s}\``).join(', ')}`);
+  }
+  if (links.length > 0) {
+    contextLines.push(`Links: ${links.map((l) => (l.startsWith('[[') ? l : `[[${l}]]`)).join(', ')}`);
+  }
+  if (mem.supersedes) {
+    contextLines.push(`Supersedes: [[${mem.supersedes}]]`);
+  }
+
+  return [
+    fmLines.join('\n'),
+    '',
+    `# ${mem.title}`,
+    '',
+    mem.body.trim(),
+    '',
+    '## Links & Context',
+    ...contextLines.map((l) => `- ${l}`),
+    '',
+  ].join('\n');
+}
+
+export function writeMemoryNote(vaultDir: string, mem: MemoryRecord): string {
+  ensureVaultStructure(vaultDir);
+  const relPath = computeMemoryRelPath(mem);
+  const absPath = path.join(vaultDir, relPath);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  const content = serializeMemoryNote({ ...mem, md_path: relPath });
+  const tmpPath = `${absPath}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, absPath);
+  return relPath;
+}
+
+function parseScalar(raw: string): string {
+  const s = raw.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    try {
+      if (s.startsWith('"')) return JSON.parse(s);
+    } catch {
+      // fall through
+    }
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function parseInlineArray(raw: string): string[] {
+  const inner = raw.trim().slice(1, -1).trim();
+  if (!inner) return [];
+  const items: string[] = [];
+  let current = '';
+  let quote: string | null = null;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < inner.length) {
+        current += ch + inner[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === ',') {
+      const val = parseScalar(current);
+      if (val) items.push(val);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  const last = parseScalar(current);
+  if (last) items.push(last);
+  return items;
+}
+
+function parseFrontmatter(content: string): { meta: Record<string, unknown>; body: string } {
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  if (!match) {
+    return { meta: {}, body: content };
+  }
+  const yamlText = match[1];
+  const body = match[2];
+  const meta: Record<string, unknown> = {};
+  const lines = yamlText.split(/\r?\n/);
+  let currentListKey: string | null = null;
+
+  for (const line of lines) {
+    const listItem = line.match(/^\s*-\s+(.*)$/);
+    if (listItem && currentListKey) {
+      const arr = Array.isArray(meta[currentListKey]) ? (meta[currentListKey] as string[]) : [];
+      arr.push(parseScalar(listItem[1]));
+      meta[currentListKey] = arr;
+      continue;
+    }
+    currentListKey = null;
+    const kv = line.match(/^([A-Za-z0-9_]+)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1];
+    const rawVal = kv[2].trim();
+    if (rawVal === '' || rawVal === '|') {
+      meta[key] = [];
+      currentListKey = key;
+    } else if (rawVal === 'null' || rawVal === '~') {
+      meta[key] = null;
+    } else if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
+      meta[key] = parseInlineArray(rawVal);
+    } else if (/^-?\d+$/.test(rawVal)) {
+      meta[key] = Number(rawVal);
+    } else {
+      meta[key] = parseScalar(rawVal);
+    }
+  }
+  return { meta, body };
+}
+
+function extractBodyWithoutGeneratedSection(body: string): { titleFromHeading: string | null; cleanBody: string } {
+  const lines = body.split(/\r?\n/);
+  let titleFromHeading: string | null = null;
+  let startIdx = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    const h1 = trimmed.match(/^#\s+(.+)$/);
+    if (h1) {
+      titleFromHeading = h1[1].trim();
+      startIdx = i + 1;
+    }
+    break;
+  }
+  const rest = lines.slice(startIdx).join('\n');
+  const markerIdx = rest.search(/\r?\n##\s+Links & Context\b/);
+  const cleanBody = (markerIdx >= 0 ? rest.slice(0, markerIdx) : rest).trim();
+  return { titleFromHeading, cleanBody };
+}
+
+export function extractWikilinks(text: string): string[] {
+  const links = new Set<string>();
+  const re = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const target = m[1].trim();
+    if (target) links.add(target);
+  }
+  return Array.from(links);
+}
+
+export function parseMemoryNote(content: string, relPath: string): MemoryRecord | null {
+  const normRel = normalizeRelPath(relPath);
+  const { meta, body } = parseFrontmatter(content);
+  const { titleFromHeading, cleanBody } = extractBodyWithoutGeneratedSection(body);
+  const folder = normRel.split('/')[0] || '';
+  const inferredType: MemoryType = FOLDER_TO_TYPE[folder] || 'decision';
+
+  const id =
+    typeof meta.id === 'string' && meta.id.trim()
+      ? meta.id.trim()
+      : `note_${sha256(normRel)}`;
+
+  const baseName = path.basename(normRel, '.md');
+  const title =
+    typeof meta.title === 'string' && meta.title.trim()
+      ? meta.title.trim()
+      : titleFromHeading || baseName;
+
+  const rawType = typeof meta.type === 'string' ? meta.type : inferredType;
+  const type: MemoryType = rawType in TYPE_TO_FOLDER ? (rawType as MemoryType) : inferredType;
+  const importance =
+    typeof meta.importance === 'number' && Number.isFinite(meta.importance)
+      ? Math.max(1, Math.min(5, Math.round(meta.importance)))
+      : 3;
+
+  const rawStatus = typeof meta.status === 'string' ? meta.status : 'active';
+  const status: MemoryStatus =
+    rawStatus === 'active' || rawStatus === 'superseded' || rawStatus === 'resolved' || rawStatus === 'archived'
+      ? rawStatus
+      : 'active';
+
+  const toStrArray = (v: unknown): string[] =>
+    Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : [];
+
+  const tags = toStrArray(meta.tags);
+  const files = toStrArray(meta.files).map(normalizeRelPath);
+  const symbols = toStrArray(meta.symbols);
+  const metaLinks = toStrArray(meta.links);
+  const wikiLinks = extractWikilinks(body);
+  const links = Array.from(new Set([...metaLinks, ...wikiLinks]));
+
+  const now = new Date().toISOString();
+  const created_at =
+    typeof meta.created_at === 'string' && meta.created_at.trim() ? meta.created_at.trim() : now;
+  const updated_at =
+    typeof meta.updated_at === 'string' && meta.updated_at.trim() ? meta.updated_at.trim() : now;
+
+  return {
+    id,
+    title,
+    type,
+    body: cleanBody || body.trim(),
+    importance,
+    status,
+    tags,
+    files,
+    symbols,
+    links,
+    supersedes: typeof meta.supersedes === 'string' ? meta.supersedes : null,
+    session_id: typeof meta.session_id === 'string' ? meta.session_id : null,
+    branch: typeof meta.branch === 'string' ? meta.branch : null,
+    md_path: normRel,
+    content_hash: sha256(content),
+    access_count: 0,
+    created_at,
+    updated_at,
+    last_accessed_at: updated_at,
+  };
+}
+
+export function appendSessionNote(vaultDir: string, dateStr: string, markdownBlock: string): string {
+  ensureVaultStructure(vaultDir);
+  const relPath = `01-Sessions/${dateStr}-session.md`;
+  const absPath = path.join(vaultDir, relPath);
+  if (!fs.existsSync(absPath)) {
+    const now = new Date().toISOString();
+    const header = [
+      '---',
+      `id: ${yamlStr(`session_${dateStr}`)}`,
+      `title: ${yamlStr(`Session Log ${dateStr}`)}`,
+      'type: session',
+      'importance: 3',
+      'status: active',
+      'tags: ["session", "log"]',
+      'files: []',
+      'symbols: []',
+      'links: []',
+      'supersedes: null',
+      'session_id: null',
+      `created_at: ${yamlStr(now)}`,
+      `updated_at: ${yamlStr(now)}`,
+      '---',
+      '',
+      `# Session Log ${dateStr}`,
+      '',
+    ].join('\n');
+    fs.writeFileSync(absPath, header + markdownBlock.trim() + '\n', 'utf8');
+  } else {
+    const existing = fs.readFileSync(absPath, 'utf8');
+    const updated = existing.trimEnd() + '\n\n' + markdownBlock.trim() + '\n';
+    fs.writeFileSync(absPath, updated, 'utf8');
+  }
+  return relPath;
+}
+
+export function upsertMemoryInDb(db: DatabaseSync, mem: MemoryRecord): void {
+  db.prepare(`
+    INSERT INTO memories (
+      id, title, type, body, importance, status,
+      tags_json, files_json, symbols_json, links_json,
+      supersedes, session_id, branch, md_path, content_hash,
+      file_mtime_ms, file_size,
+      access_count, created_at, updated_at, last_accessed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      title = excluded.title,
+      type = excluded.type,
+      body = excluded.body,
+      importance = excluded.importance,
+      status = excluded.status,
+      tags_json = excluded.tags_json,
+      files_json = excluded.files_json,
+      symbols_json = excluded.symbols_json,
+      links_json = excluded.links_json,
+      supersedes = excluded.supersedes,
+      session_id = excluded.session_id,
+      branch = excluded.branch,
+      md_path = excluded.md_path,
+      content_hash = excluded.content_hash,
+      file_mtime_ms = excluded.file_mtime_ms,
+      file_size = excluded.file_size,
+      updated_at = excluded.updated_at
+  `).run(
+    mem.id,
+    mem.title,
+    mem.type,
+    mem.body,
+    mem.importance,
+    mem.status,
+    JSON.stringify(mem.tags),
+    JSON.stringify(mem.files),
+    JSON.stringify(mem.symbols),
+    JSON.stringify(mem.links),
+    mem.supersedes,
+    mem.session_id,
+    mem.branch ?? null,
+    mem.md_path,
+    mem.content_hash,
+    mem.file_mtime_ms ?? 0,
+    mem.file_size ?? 0,
+    mem.access_count,
+    mem.created_at,
+    mem.updated_at,
+    mem.last_accessed_at,
+  );
+
+  db.prepare('DELETE FROM memories_fts WHERE id = ?').run(mem.id);
+  db.prepare(
+    'INSERT INTO memories_fts (id, title, body, tags, files, symbols) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(
+    mem.id,
+    mem.title,
+    mem.body,
+    mem.tags.join(' '),
+    mem.files.join(' '),
+    mem.symbols.join(' '),
+  );
+
+  db.prepare('DELETE FROM edges WHERE source_id = ?').run(mem.id);
+  const insertEdge = db.prepare(
+    'INSERT OR IGNORE INTO edges (source_id, target_id, relation, weight) VALUES (?, ?, ?, ?)',
+  );
+  for (const f of mem.files) {
+    insertEdge.run(mem.id, f, 'mentions_file', 1.2);
+  }
+  for (const s of mem.symbols) {
+    insertEdge.run(mem.id, s, 'mentions_symbol', 1.1);
+  }
+  for (const l of mem.links) {
+    insertEdge.run(mem.id, l, 'wikilink', 1.0);
+  }
+  if (mem.supersedes) {
+    insertEdge.run(mem.id, mem.supersedes, 'supersedes', 1.5);
+  }
+}
+
+function walkMarkdownFiles(dir: string, rootDir: string, out: string[] = []): string[] {
+  if (!fs.existsSync(dir)) return out;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const rel = normalizeRelPath(path.relative(rootDir, full));
+      if (rel === '06-CodeGraph') continue;
+      walkMarkdownFiles(full, rootDir, out);
+    } else if (entry.isFile() && entry.name.endsWith('.md')) {
+      const rel = normalizeRelPath(path.relative(rootDir, full));
+      if (rel === '_Home.md') continue;
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+export function syncVaultToDb(vaultDir: string, db: DatabaseSync): VaultSyncResult {
+  ensureVaultStructure(vaultDir);
+  const files = walkMarkdownFiles(vaultDir, vaultDir);
+  const existingRows = db
+    .prepare('SELECT id, md_path, content_hash, file_mtime_ms, file_size FROM memories')
+    .all() as Array<{
+      id: string;
+      md_path: string;
+      content_hash: string;
+      file_mtime_ms: number;
+      file_size: number;
+    }>;
+
+  const byPath = new Map<
+    string,
+    { id: string; content_hash: string; file_mtime_ms: number; file_size: number }
+  >();
+  for (const row of existingRows) {
+    byPath.set(normalizeRelPath(row.md_path), {
+      id: row.id,
+      content_hash: row.content_hash,
+      file_mtime_ms: row.file_mtime_ms,
+      file_size: row.file_size,
+    });
+  }
+
+  const seenIds = new Set<string>();
+  let added = 0;
+  let updated = 0;
+  let unchanged = 0;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const relPath of files) {
+      const absPath = path.join(vaultDir, relPath);
+      const stat = fs.statSync(absPath);
+      const mtimeMs = Math.trunc(stat.mtimeMs);
+      const size = stat.size;
+      const existing = byPath.get(relPath);
+
+      if (
+        existing &&
+        existing.file_mtime_ms > 0 &&
+        existing.file_mtime_ms === mtimeMs &&
+        existing.file_size === size
+      ) {
+        seenIds.add(existing.id);
+        unchanged++;
+        continue;
+      }
+
+      const content = fs.readFileSync(absPath, 'utf8');
+      const hash = sha256(content);
+      if (existing && existing.content_hash === hash) {
+        db.prepare('UPDATE memories SET file_mtime_ms = ?, file_size = ? WHERE id = ?').run(
+          mtimeMs,
+          size,
+          existing.id,
+        );
+        seenIds.add(existing.id);
+        unchanged++;
+        continue;
+      }
+
+      const parsed = parseMemoryNote(content, relPath);
+      if (!parsed) continue;
+      parsed.file_mtime_ms = mtimeMs;
+      parsed.file_size = size;
+      seenIds.add(parsed.id);
+
+      const idExists = db.prepare('SELECT 1 FROM memories WHERE id = ?').get(parsed.id);
+      upsertMemoryInDb(db, parsed);
+      if (idExists) updated++;
+      else added++;
+    }
+
+    let removed = 0;
+    for (const row of existingRows) {
+      if (!seenIds.has(row.id)) {
+        db.prepare('DELETE FROM memories WHERE id = ?').run(row.id);
+        db.prepare('DELETE FROM memories_fts WHERE id = ?').run(row.id);
+        db.prepare('DELETE FROM edges WHERE source_id = ?').run(row.id);
+        removed++;
+      }
+    }
+    db.exec('COMMIT');
+    return { added, updated, removed, unchanged };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function rebuildHomeMoc(vaultDir: string, db: DatabaseSync): string {
+  ensureVaultStructure(vaultDir);
+  const pinned = db
+    .prepare("SELECT id, title, md_path FROM memories WHERE type = 'pin' AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 12")
+    .all() as Array<{ id: string; title: string; md_path: string }>;
+
+  const tasks = db
+    .prepare("SELECT id, title, md_path, importance FROM memories WHERE type = 'task' AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 12")
+    .all() as Array<{ id: string; title: string; md_path: string; importance: number }>;
+
+  const recent = db
+    .prepare("SELECT id, title, type, md_path, updated_at FROM memories WHERE status = 'active' AND type NOT IN ('pin', 'task', 'session') ORDER BY updated_at DESC LIMIT 15")
+    .all() as Array<{ id: string; title: string; type: string; md_path: string; updated_at: string }>;
+
+  const latestCp = db
+    .prepare('SELECT goal, current_state, next_steps_json, blockers_json, active_files_json, created_at FROM checkpoints ORDER BY created_at DESC LIMIT 1')
+    .get() as
+    | {
+        goal: string;
+        current_state: string;
+        next_steps_json: string;
+        blockers_json: string;
+        active_files_json: string;
+        created_at: string;
+      }
+    | undefined;
+
+  const hotspots = db
+    .prepare(`
+      SELECT cf.path, cf.language, cf.loc, cf.churn,
+        (SELECT COUNT(*) FROM code_edges ce WHERE ce.target_file = cf.path) AS incoming
+      FROM code_files cf
+      ORDER BY incoming DESC, cf.churn DESC, cf.loc DESC
+      LIMIT 10
+    `)
+    .all() as Array<{ path: string; language: string; loc: number; churn: number; incoming: number }>;
+
+  const linkFor = (mdPath: string, title: string) => {
+    const noteName = mdPath.replace(/\.md$/, '');
+    return `[[${noteName}|${title}]]`;
+  };
+
+  const lines: string[] = [
+    '# Agy-mem Dashboard (`_Home`)',
+    '',
+    `> Auto-updated at \`${new Date().toISOString()}\``,
+    '',
+    '## Pinned Invariants',
+    ...(pinned.length > 0 ? pinned.map((p) => `- ${linkFor(p.md_path, p.title)}`) : ['- *(none yet)*']),
+    '',
+    '## Latest Checkpoint',
+  ];
+
+  if (latestCp) {
+    const nextSteps = JSON.parse(latestCp.next_steps_json || '[]') as string[];
+    const blockers = JSON.parse(latestCp.blockers_json || '[]') as string[];
+    lines.push(`- **Goal**: ${latestCp.goal}`);
+    lines.push(`- **State**: ${latestCp.current_state}`);
+    lines.push(`- **Saved**: ${latestCp.created_at}`);
+    if (nextSteps.length > 0) lines.push(`- **Next**: ${nextSteps.join(' | ')}`);
+    if (blockers.length > 0) lines.push(`- **Blockers**: ${blockers.join(' | ')}`);
+  } else {
+    lines.push('- *(no checkpoints yet)*');
+  }
+
+  lines.push('', '## Active Tasks');
+  lines.push(...(tasks.length > 0 ? tasks.map((t) => `- [P${t.importance}] ${linkFor(t.md_path, t.title)}`) : ['- *(no active tasks)*']));
+
+  lines.push('', '## Recent Decisions, Bugs & Architecture');
+  lines.push(...(recent.length > 0 ? recent.map((r) => `- \`${r.type}\` ${linkFor(r.md_path, r.title)}`) : ['- *(none yet)*']));
+
+  lines.push('', '## Top CodeGraph Hotspots');
+  lines.push(
+    ...(hotspots.length > 0
+      ? hotspots.map((h) => `- [[06-CodeGraph/code-${slugify(h.path)}|${h.path}]] (${h.language}, ${h.loc} LOC, ${h.incoming} callers, churn ${h.churn})`)
+      : ['- *(run `agymem_codegraph_index` to populate)*']),
+  );
+  lines.push('');
+
+  const homePath = path.join(vaultDir, '_Home.md');
+  fs.writeFileSync(homePath, lines.join('\n'), 'utf8');
+  return '_Home.md';
+}

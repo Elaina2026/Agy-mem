@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#14181F"/>
+  <!-- Main off-white stylized A arch (left leg + rounded apex + upper-right arm) -->
+  <path
+    d="M27 104 C22 104 20 100 22 95 L55 28 C58 22 65 22 68 28 L82 57 C83 60 81 63 78 64 L66 68 C63 69 61 67 60 64 L57 57 L40 96 C38 101 35 104 30 104 Z"
+    fill="#F3F5F7"
+  />
+  <!-- Detached lower-right foot in vibrant yellow -->
+  <path
+    d="M73 79 C72 76 74 73 77 72 L89 68 C92 67 95 69 97 72 L106 94 C108 99 105 104 99 104 L85 104 C81 104 79 101 77 96 Z"
+    fill="#FACC15"
+  />
+  <!-- Yellow accent dot tucked under the arch -->
+  <circle cx="57" cy="95" r="9.5" fill="#FACC15"/>
+</svg>

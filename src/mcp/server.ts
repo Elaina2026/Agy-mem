@@ -1,0 +1,527 @@
+#!/usr/bin/env node
+import readline from 'node:readline';
+import { indexWorkspaceCodeGraph, queryCodeGraph } from '../core/codegraph.js';
+import { openDb } from '../core/db.js';
+import { embedText, isExternalEmbedConfigured, upsertEmbedding } from '../core/embeddings.js';
+import {
+  buildBootBriefing,
+  consolidateMemory,
+  forgetMemory,
+  getMemoriesByIds,
+  recallHybrid,
+  remember,
+  saveCheckpoint,
+} from '../core/memory.js';
+import {
+  resolveGlobalStoragePaths,
+  resolveStoragePaths,
+  resolveWorkspace,
+} from '../core/paths.js';
+import {
+  ensureVaultStructure,
+  MemoryStatus,
+  MemoryType,
+  rebuildHomeMoc,
+  syncVaultToDb,
+} from '../core/vault.js';
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+const TOOLS = [
+  {
+    name: 'agymem_boot',
+    description:
+      'Load a compact token-budgeted startup briefing (Project Overview, Project Map, pinned invariants, global rules, latest checkpoint, open tasks, relevant context, and CodeGraph summary).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string', description: 'Workspace root path (optional)' },
+        goal: { type: 'string', description: 'Current task or goal for contextual recall' },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Active file paths for CodeGraph-boosted recall',
+        },
+        maxTokens: { type: 'number', description: 'Token budget (default 750)' },
+      },
+    },
+  },
+  {
+    name: 'agymem_remember',
+    description:
+      'Persist a durable memory note into the Obsidian Markdown Vault and SQLite FTS5 + Graph index. Supports workspace or global scope and duplicate detection.',
+    inputSchema: {
+      type: 'object',
+      required: ['title', 'type', 'body'],
+      properties: {
+        workspace: { type: 'string', description: 'Workspace root path (optional)' },
+        scope: {
+          type: 'string',
+          enum: ['workspace', 'global'],
+          description: 'Store in workspace vault (default) or cross-workspace global vault',
+        },
+        dedupe: {
+          type: 'string',
+          enum: ['warn', 'update'],
+          description: 'warn (default) returns possibleDuplicates; update overwrites top similar active note',
+        },
+        id: { type: 'string', description: 'Existing memory ID to update (optional)' },
+        title: { type: 'string', description: 'Short descriptive title' },
+        type: {
+          type: 'string',
+          enum: ['pin', 'session', 'decision', 'bug', 'architecture', 'task', 'lesson'],
+          description: 'Memory category (maps to Obsidian vault folder)',
+        },
+        body: { type: 'string', description: 'Concise markdown content' },
+        importance: { type: 'number', description: 'Priority 1-5 (default 3, pin=5)' },
+        tags: { type: 'array', items: { type: 'string' } },
+        files: { type: 'array', items: { type: 'string' }, description: 'Related repo-relative file paths' },
+        symbols: { type: 'array', items: { type: 'string' }, description: 'Related symbol names' },
+        links: { type: 'array', items: { type: 'string' }, description: 'Obsidian [[wikilink]] targets' },
+        supersedes: { type: 'string', description: 'ID of outdated memory this replaces' },
+        session_id: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'agymem_recall',
+    description:
+      'Hybrid memory retrieval combining FTS5 BM25 search, accent-stripped trigram/embedding similarity, CodeGraph 1-hop proximity, importance, recency decay, and reinforcement.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string' },
+        query: { type: 'string', description: 'Search query (optional)' },
+        type: {
+          type: 'string',
+          enum: ['pin', 'session', 'decision', 'bug', 'architecture', 'task', 'lesson'],
+        },
+        tags: { type: 'array', items: { type: 'string' } },
+        file: { type: 'string', description: 'Boost memories linked to this file and its CodeGraph neighbors' },
+        symbol: { type: 'string', description: 'Boost memories linked to this symbol' },
+        status: { type: 'string', enum: ['active', 'superseded', 'resolved', 'archived'] },
+        mode: {
+          type: 'string',
+          enum: ['compact', 'full'],
+          description: 'compact (default) returns 1-line summaries to save tokens; full returns full bodies',
+        },
+        branch: { type: 'string', description: 'Optional git branch override' },
+        limit: { type: 'number', description: 'Max items (default 10)' },
+        maxTokens: { type: 'number', description: 'Token budget (default 800)' },
+      },
+    },
+  },
+  {
+    name: 'agymem_get',
+    description:
+      'Fetch full memory bodies for specific memory IDs (second step of Progressive Recall after compact agymem_recall).',
+    inputSchema: {
+      type: 'object',
+      required: ['ids'],
+      properties: {
+        workspace: { type: 'string' },
+        scope: { type: 'string', enum: ['workspace', 'global'] },
+        ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'List of memory IDs to expand',
+        },
+      },
+    },
+  },
+  {
+    name: 'agymem_checkpoint',
+    description:
+      'Save a compaction-proof session checkpoint (goal, current state, completed, next steps, blockers, active files) into SQLite and append to Obsidian 01-Sessions/ daily log.',
+    inputSchema: {
+      type: 'object',
+      required: ['goal', 'current_state'],
+      properties: {
+        workspace: { type: 'string' },
+        session_id: { type: 'string' },
+        goal: { type: 'string' },
+        current_state: { type: 'string' },
+        completed: { type: 'array', items: { type: 'string' } },
+        next_steps: { type: 'array', items: { type: 'string' } },
+        blockers: { type: 'array', items: { type: 'string' } },
+        active_files: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
+    name: 'agymem_forget',
+    description:
+      'Archive, resolve, or supersede an outdated memory in SQLite and Obsidian frontmatter.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        workspace: { type: 'string' },
+        id: { type: 'string' },
+        status: { type: 'string', enum: ['archived', 'resolved', 'superseded'] },
+        deleteFile: { type: 'boolean', description: 'Delete the .md file completely (default false)' },
+      },
+    },
+  },
+  {
+    name: 'agymem_consolidate',
+    description:
+      'Consolidate recent checkpoints into a weekly summary note (01-Sessions/YYYY-Www-summary.md) and archive old session logs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string' },
+        days: { type: 'number', description: 'Number of days of checkpoints to summarize (default 7)' },
+        archiveOlderThanDays: { type: 'number', description: 'Archive session notes older than N days (default 14)' },
+      },
+    },
+  },
+  {
+    name: 'agymem_codegraph_index',
+    description:
+      'Incrementally index the workspace codebase (symbols, imports, tsconfig path aliases, callers) into SQLite and export top hotspot notes into Obsidian 06-CodeGraph/.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string' },
+        exportVaultNotes: { type: 'boolean', description: 'Export 06-CodeGraph/*.md notes (default true)' },
+        maxVaultNotes: { type: 'number', description: 'Max CodeGraph notes to export (default 60)' },
+      },
+    },
+  },
+  {
+    name: 'agymem_codegraph_query',
+    description:
+      'Query CodeGraph for a file path or symbol name: returns symbol skeleton, dependencies, blast radius (importers & callers), AND fused memories/decisions/bugs linked to that code.',
+    inputSchema: {
+      type: 'object',
+      required: ['target'],
+      properties: {
+        workspace: { type: 'string' },
+        target: { type: 'string', description: 'File path (full or partial) or symbol name' },
+      },
+    },
+  },
+  {
+    name: 'agymem_vault_sync',
+    description:
+      'Two-way sync between manual edits in the Obsidian Markdown Vault and the SQLite FTS5 + Graph index, then rebuild _Home.md dashboard.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'agymem_status',
+    description:
+      'Return health and statistics for the Agy-mem Obsidian Vault, SQLite index, CodeGraph, checkpoints, and pending session events.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string' },
+      },
+    },
+  },
+];
+
+function sendResponse(id: string | number | null | undefined, result: unknown): void {
+  if (id === undefined) return;
+  const payload = JSON.stringify({ jsonrpc: '2.0', id, result });
+  process.stdout.write(payload + '\n');
+}
+
+function sendError(
+  id: string | number | null | undefined,
+  code: number,
+  message: string,
+): void {
+  if (id === undefined) return;
+  const payload = JSON.stringify({
+    jsonrpc: '2.0',
+    id,
+    error: { code, message },
+  });
+  process.stdout.write(payload + '\n');
+}
+
+async function handleToolCall(name: string, args: Record<string, unknown>): Promise<string> {
+  if (name === 'agymem_remember' && args.scope === 'global') {
+    const globalPaths = resolveGlobalStoragePaths();
+    if (!globalPaths) {
+      throw new Error('Global memory is disabled via AGYMEM_DISABLE_GLOBAL=1');
+    }
+    ensureVaultStructure(globalPaths.vaultDir);
+    const gDb = openDb(globalPaths.dbPath);
+    try {
+      const rec = remember(globalPaths.vaultDir, gDb, globalPaths.vaultDir, {
+        id: typeof args.id === 'string' ? args.id : undefined,
+        title: String(args.title || ''),
+        type: String(args.type || 'pin') as MemoryType,
+        body: String(args.body || ''),
+        importance: typeof args.importance === 'number' ? args.importance : undefined,
+        tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+        files: Array.isArray(args.files) ? (args.files as string[]) : undefined,
+        symbols: Array.isArray(args.symbols) ? (args.symbols as string[]) : undefined,
+        links: Array.isArray(args.links) ? (args.links as string[]) : undefined,
+        supersedes: typeof args.supersedes === 'string' ? args.supersedes : undefined,
+        session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
+        dedupe: args.dedupe === 'update' ? 'update' : 'warn',
+      });
+      return JSON.stringify(
+        {
+          saved: true,
+          scope: 'global',
+          id: rec.id,
+          type: rec.type,
+          importance: rec.importance,
+          md_path: rec.md_path,
+          vault_dir: globalPaths.vaultDir,
+          ...(rec.possibleDuplicates ? { possibleDuplicates: rec.possibleDuplicates } : {}),
+        },
+        null,
+        2,
+      );
+    } finally {
+      gDb.close();
+    }
+  }
+
+  const workspace = resolveWorkspace(typeof args.workspace === 'string' ? args.workspace : undefined);
+  const { vaultDir, dbPath } = resolveStoragePaths(workspace);
+  ensureVaultStructure(vaultDir);
+  const db = openDb(dbPath);
+
+  try {
+    switch (name) {
+      case 'agymem_boot': {
+        syncVaultToDb(vaultDir, db);
+        return buildBootBriefing(workspace, db, vaultDir, {
+          goal: typeof args.goal === 'string' ? args.goal : undefined,
+          files: Array.isArray(args.files) ? (args.files as string[]) : undefined,
+          maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
+        });
+      }
+      case 'agymem_remember': {
+        const rec = remember(workspace, db, vaultDir, {
+          id: typeof args.id === 'string' ? args.id : undefined,
+          title: String(args.title || ''),
+          type: String(args.type || 'decision') as MemoryType,
+          body: String(args.body || ''),
+          importance: typeof args.importance === 'number' ? args.importance : undefined,
+          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          files: Array.isArray(args.files) ? (args.files as string[]) : undefined,
+          symbols: Array.isArray(args.symbols) ? (args.symbols as string[]) : undefined,
+          links: Array.isArray(args.links) ? (args.links as string[]) : undefined,
+          supersedes: typeof args.supersedes === 'string' ? args.supersedes : undefined,
+          session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
+          dedupe: args.dedupe === 'update' ? 'update' : 'warn',
+        });
+        if (isExternalEmbedConfigured()) {
+          const emb = await embedText(`${rec.title}\n${rec.body}`);
+          if (emb) {
+            upsertEmbedding(db, rec.id, emb.model, emb.vector, rec.content_hash);
+          }
+        }
+        return JSON.stringify(
+          {
+            saved: true,
+            scope: 'workspace',
+            id: rec.id,
+            type: rec.type,
+            importance: rec.importance,
+            md_path: rec.md_path,
+            vault_dir: vaultDir,
+            ...(rec.possibleDuplicates ? { possibleDuplicates: rec.possibleDuplicates } : {}),
+          },
+          null,
+          2,
+        );
+      }
+      case 'agymem_recall': {
+        const result = await recallHybrid(workspace, db, {
+          query: typeof args.query === 'string' ? args.query : undefined,
+          type: typeof args.type === 'string' ? (args.type as MemoryType) : undefined,
+          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          file: typeof args.file === 'string' ? args.file : undefined,
+          symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
+          status: typeof args.status === 'string' ? (args.status as MemoryStatus) : undefined,
+          mode: args.mode === 'full' ? 'full' : 'compact',
+          branch: typeof args.branch === 'string' ? args.branch : undefined,
+          limit: typeof args.limit === 'number' ? args.limit : undefined,
+          maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
+        });
+        return JSON.stringify(result, null, 2);
+      }
+      case 'agymem_get': {
+        const ids = Array.isArray(args.ids) ? (args.ids as string[]) : [];
+        if (args.scope === 'global') {
+          const gp = resolveGlobalStoragePaths();
+          if (!gp) return JSON.stringify({ items: [] }, null, 2);
+          const gDb = openDb(gp.dbPath);
+          try {
+            return JSON.stringify({ items: getMemoriesByIds(gDb, ids) }, null, 2);
+          } finally {
+            gDb.close();
+          }
+        }
+        return JSON.stringify({ items: getMemoriesByIds(db, ids) }, null, 2);
+      }
+      case 'agymem_checkpoint': {
+        const res = saveCheckpoint(workspace, db, vaultDir, {
+          session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
+          goal: String(args.goal || ''),
+          current_state: String(args.current_state || ''),
+          completed: Array.isArray(args.completed) ? (args.completed as string[]) : undefined,
+          next_steps: Array.isArray(args.next_steps) ? (args.next_steps as string[]) : undefined,
+          blockers: Array.isArray(args.blockers) ? (args.blockers as string[]) : undefined,
+          active_files: Array.isArray(args.active_files) ? (args.active_files as string[]) : undefined,
+        });
+        return JSON.stringify(res, null, 2);
+      }
+      case 'agymem_forget': {
+        const res = forgetMemory(workspace, db, vaultDir, {
+          id: String(args.id || ''),
+          status:
+            args.status === 'archived' || args.status === 'resolved' || args.status === 'superseded'
+              ? args.status
+              : undefined,
+          deleteFile: Boolean(args.deleteFile),
+        });
+        return JSON.stringify(res, null, 2);
+      }
+      case 'agymem_consolidate': {
+        const res = consolidateMemory(workspace, db, vaultDir, {
+          days: typeof args.days === 'number' ? args.days : undefined,
+          archiveOlderThanDays:
+            typeof args.archiveOlderThanDays === 'number' ? args.archiveOlderThanDays : undefined,
+        });
+        return JSON.stringify(res, null, 2);
+      }
+      case 'agymem_codegraph_index': {
+        const res = indexWorkspaceCodeGraph(workspace, db, {
+          exportVaultNotes: args.exportVaultNotes !== false,
+          vaultDir,
+          maxVaultNotes: typeof args.maxVaultNotes === 'number' ? args.maxVaultNotes : undefined,
+        });
+        rebuildHomeMoc(vaultDir, db);
+        return JSON.stringify(res, null, 2);
+      }
+      case 'agymem_codegraph_query': {
+        const res = queryCodeGraph(workspace, db, String(args.target || ''));
+        return JSON.stringify(res, null, 2);
+      }
+      case 'agymem_vault_sync': {
+        const res = syncVaultToDb(vaultDir, db);
+        rebuildHomeMoc(vaultDir, db);
+        return JSON.stringify({ ...res, vaultDir }, null, 2);
+      }
+      case 'agymem_status': {
+        const memActive = (db.prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'active'").get() as { c: number }).c;
+        const memTotal = (db.prepare('SELECT COUNT(*) AS c FROM memories').get() as { c: number }).c;
+        const codeFiles = (db.prepare('SELECT COUNT(*) AS c FROM code_files').get() as { c: number }).c;
+        const codeSymbols = (db.prepare('SELECT COUNT(*) AS c FROM code_symbols').get() as { c: number }).c;
+        const codeEdges = (db.prepare('SELECT COUNT(*) AS c FROM code_edges').get() as { c: number }).c;
+        const checkpoints = (db.prepare('SELECT COUNT(*) AS c FROM checkpoints').get() as { c: number }).c;
+        const unflushedEvents = (db.prepare('SELECT COUNT(*) AS c FROM events WHERE flushed = 0').get() as { c: number }).c;
+        return JSON.stringify(
+          {
+            workspace,
+            vaultDir,
+            dbPath,
+            memories: { active: memActive, total: memTotal },
+            codegraph: { files: codeFiles, symbols: codeSymbols, edges: codeEdges },
+            checkpoints,
+            unflushedEvents,
+          },
+          null,
+          2,
+        );
+      }
+      default:
+        throw new Error(`Unknown tool: ${name}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+const rl = readline.createInterface({
+  input: process.stdin,
+  crlfDelay: Infinity,
+});
+
+rl.on('line', async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+
+  let req: JsonRpcRequest;
+  try {
+    req = JSON.parse(trimmed) as JsonRpcRequest;
+  } catch (err) {
+    process.stderr.write(`[agy-mem] Invalid JSON-RPC line: ${String(err)}\n`);
+    return;
+  }
+
+  if (req.method === 'notifications/initialized' || req.method === 'notifications/cancelled') {
+    return;
+  }
+
+  if (req.method === 'initialize') {
+    const clientVersion =
+      typeof req.params?.protocolVersion === 'string'
+        ? req.params.protocolVersion
+        : '2024-11-05';
+    sendResponse(req.id, {
+      protocolVersion: clientVersion,
+      capabilities: {
+        tools: {},
+      },
+      serverInfo: {
+        name: 'agy-mem',
+        version: '2.2.0',
+      },
+    });
+    return;
+  }
+
+  if (req.method === 'ping') {
+    sendResponse(req.id, {});
+    return;
+  }
+
+  if (req.method === 'tools/list') {
+    sendResponse(req.id, { tools: TOOLS });
+    return;
+  }
+
+  if (req.method === 'tools/call') {
+    const params = req.params || {};
+    const toolName = typeof params.name === 'string' ? params.name : '';
+    const args =
+      params.arguments && typeof params.arguments === 'object'
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+    try {
+      const text = await handleToolCall(toolName, args);
+      sendResponse(req.id, {
+        content: [{ type: 'text', text }],
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendResponse(req.id, {
+        isError: true,
+        content: [{ type: 'text', text: `Agy-mem error: ${msg}` }],
+      });
+    }
+    return;
+  }
+
+  sendError(req.id, -32601, `Method not found: ${req.method}`);
+});

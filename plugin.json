@@ -1,0 +1,12 @@
+{
+  "name": "agy-mem",
+  "displayName": "Agy-mem",
+  "version": "2.3.0",
+  "description": "Zero-amnesia long-session memory engine for Antigravity with Obsidian Markdown Vault storage and CodeGraph fusion.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Index this workspace's CodeGraph and boot Agy-mem briefing",
+    "Save a Agy-mem checkpoint and pin our core architectural invariants",
+    "Query Agy-mem CodeGraph for a file's blast radius and past decisions"
+  ]
+}

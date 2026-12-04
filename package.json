@@ -1,0 +1,40 @@
+{
+  "name": "agy-mem",
+  "version": "2.3.0",
+  "description": "Zero-amnesia long-session memory engine for Antigravity with Obsidian Markdown Vault storage and CodeGraph fusion.",
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "memory",
+    "obsidian",
+    "codegraph",
+    "ai-agents",
+    "agy-mem"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "agy-mem-mcp": "dist/src/mcp/server.js",
+    "agy-mem": "dist/src/bin/cli.js"
+  },
+  "files": [
+    "dist",
+    "plugin.json",
+    "assets",
+    "rules",
+    "skills",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --no-warnings --test dist/tests/*.test.js",
+    "install-plugin": "tsc && node --no-warnings scripts/install-antigravity.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.0"
+  }
+}

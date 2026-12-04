@@ -1,0 +1,25 @@
+---
+name: agy-mem
+description: Manage long-session coding memory with Agy-mem's Obsidian Markdown Vault and SQLite FTS5 + CodeGraph hybrid recall. Use when storing decisions, pinning invariants, recalling past context, or syncing manual Obsidian edits.
+---
+
+# Agy-mem Memory Workflow
+
+Agy-mem stores human-readable Markdown notes in `<workspace>/.agy-mem/vault/` (compatible with Obsidian Graph View, `[[wikilinks]]`, and `#tags`) and indexes them in `<workspace>/.agy-mem/index.sqlite`.
+
+## Core Tools
+
+- `agymem_boot`: Load Project Overview, Project Map, pinned & global invariants, latest checkpoint, open tasks, and relevant context within a strict token budget.
+- `agymem_remember`: Save a `pin`, `decision`, `bug`, `architecture`, `task`, `lesson`, or `session` note (`scope: "workspace"` or `"global"`, `dedupe: "warn"` or `"update"`).
+- `agymem_recall`: Hybrid search (FTS5 BM25 + accent-stripped trigram/embedding similarity + CodeGraph 1-hop proximity + importance + recency/reinforcement).
+- `agymem_consolidate`: Summarize recent checkpoints into a weekly note and archive old session logs.
+- `agymem_forget`: Archive, resolve, or supersede outdated notes without losing history.
+- `agymem_vault_sync`: Sync manual edits made inside Obsidian back into SQLite and rebuild `_Home.md`.
+- `agymem_status`: Check vault, memory, CodeGraph, checkpoint, and pending event counts.
+
+## Best Practices
+
+1. Keep notes atomic and concise (1 decision or bug per note).
+2. Use `type: "pin"` (`importance: 5`) for hard constraints, user preferences, and invariants that must never be forgotten.
+3. Use `type: "architecture"` with `tags: ["overview"]` (`importance: 5`) to maintain a concise `## Project Overview` that loads automatically at every `SessionStart`.
+4. Always pass `supersedes` when replacing an older decision so stale facts do not pollute recall.
