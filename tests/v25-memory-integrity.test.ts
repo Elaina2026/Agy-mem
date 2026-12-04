@@ -1182,6 +1182,9 @@ test('Post-audit fixes: [auto] ERROR/MAX_TURNS, JSON redaction, global DB recove
         JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'agymem_checkpoint', arguments: { workspace: ws, goal: '  ', current_state: '' } } }),
         JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'agymem_get', arguments: { workspace: ws, ids: [123, null] } } }),
         JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'agymem_recall', arguments: { workspace: ws, tags: [123, 'ok'] } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'agymem_recall', arguments: { workspace: ws, query: 'SQLite lock order', type: null } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'agymem_recall', arguments: { workspace: ws, query: 'SQLite lock order', type: '' } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'agymem_recall', arguments: { workspace: ws, query: 'SQLite lock order', status: '' } } }),
       ]) {
         child.stdin.write(line + '\n');
       }
@@ -1190,6 +1193,12 @@ test('Post-audit fixes: [auto] ERROR/MAX_TURNS, JSON redaction, global DB recove
     assert.equal((mcpResps.find((r) => r.id === 1)?.result as { isError?: boolean })?.isError, true, 'Empty checkpoint goal/state must error');
     assert.notEqual((mcpResps.find((r) => r.id === 2)?.result as { isError?: boolean })?.isError, true, 'Non-string ids must not throw TypeError');
     assert.notEqual((mcpResps.find((r) => r.id === 3)?.result as { isError?: boolean })?.isError, true, 'Non-string tags must not throw TypeError');
+    for (const rid of [4, 5, 6]) {
+      const r = mcpResps.find((x) => x.id === rid)?.result as { isError?: boolean; content: Array<{ text: string }> };
+      assert.notEqual(r?.isError, true);
+      const parsed = JSON.parse(r.content[0].text) as { items: Array<{ title: string }> };
+      assert.ok(parsed.items.some((i) => i.title === 'DB Core Invariant'), `agymem_recall id=${rid} must return pin when optional type/status is null/empty`);
+    }
   } finally {
     if (prevGV === undefined) delete process.env.AGYMEM_GLOBAL_VAULT;
     else process.env.AGYMEM_GLOBAL_VAULT = prevGV;

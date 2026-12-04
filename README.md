@@ -252,7 +252,7 @@ When working inside multiple terminals or Swarm subagent workspaces, CLI command
 ```bash
 npm install               # Install TypeScript & @types/node (devDependencies only)
 npm run build             # Compile src/ + tests/ -> dist/
-npm test                  # Run full 53-test suite (tsc + node --test)
+npm test                  # Run full 54-test suite (tsc + node --test)
 npm run install-plugin    # Build & install to ~/.gemini/config/plugins/agy-mem
 ```
 

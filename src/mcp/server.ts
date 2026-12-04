@@ -37,6 +37,18 @@ function validateMemoryType(raw: unknown, fallback: MemoryType): MemoryType {
   return raw as MemoryType;
 }
 
+function validateOptionalMemoryType(raw: unknown): MemoryType | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  return validateMemoryType(raw, 'decision');
+}
+
+function validateOptionalMemoryStatus(raw: unknown): MemoryStatus | undefined {
+  if (raw === 'active' || raw === 'superseded' || raw === 'resolved' || raw === 'archived') {
+    return raw;
+  }
+  return undefined;
+}
+
 function filterStringArray(val: unknown): string[] | undefined {
   if (!Array.isArray(val)) return undefined;
   return val.filter((x): x is string => typeof x === 'string');
@@ -383,11 +395,11 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
       case 'agymem_recall': {
         const result = await recallHybrid(globalPaths.vaultDir, gDb, {
           query: typeof args.query === 'string' ? args.query : undefined,
-          type: args.type !== undefined ? validateMemoryType(args.type, 'decision') : undefined,
+          type: validateOptionalMemoryType(args.type),
           tags: filterStringArray(args.tags),
           file: typeof args.file === 'string' ? args.file : undefined,
           symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
-          status: typeof args.status === 'string' ? (args.status as MemoryStatus) : undefined,
+          status: validateOptionalMemoryStatus(args.status),
           mode: args.mode === 'full' ? 'full' : 'compact',
           branch: typeof args.branch === 'string' ? args.branch : undefined,
           limit: typeof args.limit === 'number' ? args.limit : undefined,
@@ -469,11 +481,11 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
           try {
             const gRes = await recallHybrid(gp.vaultDir, gDb, {
               query: typeof args.query === 'string' ? args.query : undefined,
-              type: args.type !== undefined ? validateMemoryType(args.type, 'decision') : undefined,
+              type: validateOptionalMemoryType(args.type),
               tags: filterStringArray(args.tags),
               file: typeof args.file === 'string' ? args.file : undefined,
               symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
-              status: typeof args.status === 'string' ? (args.status as MemoryStatus) : undefined,
+              status: validateOptionalMemoryStatus(args.status),
               mode: args.mode === 'full' ? 'full' : 'compact',
               branch: typeof args.branch === 'string' ? args.branch : undefined,
               limit: typeof args.limit === 'number' ? args.limit : undefined,
@@ -588,11 +600,11 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
       case 'agymem_recall': {
         const recallOpts = {
           query: typeof args.query === 'string' ? args.query : undefined,
-          type: args.type !== undefined ? validateMemoryType(args.type, 'decision') : undefined,
+          type: validateOptionalMemoryType(args.type),
           tags: filterStringArray(args.tags),
           file: typeof args.file === 'string' ? args.file : undefined,
           symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
-          status: typeof args.status === 'string' ? (args.status as MemoryStatus) : undefined,
+          status: validateOptionalMemoryStatus(args.status),
           mode: (args.mode === 'full' ? 'full' : 'compact') as 'compact' | 'full',
           branch: typeof args.branch === 'string' ? args.branch : undefined,
           limit: typeof args.limit === 'number' ? args.limit : undefined,
