@@ -5,23 +5,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { indexWorkspaceCodeGraph, queryCodeGraph } from '../core/codegraph.js';
 import { openDb } from '../core/db.js';
-import { reindexEmbeddings } from '../core/embeddings.js';
+import { embedText, isExternalEmbedConfigured, reindexEmbeddings, upsertEmbedding } from '../core/embeddings.js';
 import {
   buildBootBriefing,
   consolidateMemory,
-  recall,
+  recallHybrid,
   remember,
 } from '../core/memory.js';
 import {
+  resolveCliWorkspace,
   resolveGlobalStoragePaths,
   resolveStoragePaths,
-  resolveWorkspace,
 } from '../core/paths.js';
 import {
   ensureVaultStructure,
   MemoryType,
   rebuildHomeMoc,
   syncVaultToDb,
+  TYPE_TO_FOLDER,
 } from '../core/vault.js';
 
 function printHelp(): void {
@@ -106,7 +107,7 @@ function cmdStatus(args: string[]): void {
     return;
   }
 
-  const ws = resolveWorkspace(positionals[0]);
+  const ws = resolveCliWorkspace(positionals[0]);
   const { vaultDir, dbPath } = resolveStoragePaths(ws);
   if (!fs.existsSync(dbPath)) {
     console.log(JSON.stringify({ initialized: false, workspace: ws, vaultDir, dbPath }, null, 2));
@@ -139,7 +140,7 @@ function cmdStatus(args: string[]): void {
   }
 }
 
-function cmdSearch(args: string[]): void {
+async function cmdSearch(args: string[]): Promise<void> {
   const { flags, positionals } = parseFlags(args);
   const query = positionals[0];
   if (!query) {
@@ -157,7 +158,7 @@ function cmdSearch(args: string[]): void {
     }
     const gDb = openDb(gp.dbPath);
     try {
-      const res = recall(gp.vaultDir, gDb, { query, maxTokens: 1000, limit, mode });
+      const res = await recallHybrid(gp.vaultDir, gDb, { query, maxTokens: 1000, limit, mode });
       console.log(JSON.stringify({ scope: 'global', ...res }, null, 2));
     } finally {
       gDb.close();
@@ -165,7 +166,7 @@ function cmdSearch(args: string[]): void {
     return;
   }
 
-  const ws = resolveWorkspace(positionals[1]);
+  const ws = resolveCliWorkspace(positionals[1]);
   const { dbPath } = resolveStoragePaths(ws);
   if (!fs.existsSync(dbPath)) {
     console.log(JSON.stringify({ initialized: false, workspace: ws, items: [], totalTokens: 0 }, null, 2));
@@ -173,7 +174,7 @@ function cmdSearch(args: string[]): void {
   }
   const db = openDb(dbPath);
   try {
-    const res = recall(ws, db, { query, maxTokens: 1000, limit, mode });
+    const res = await recallHybrid(ws, db, { query, maxTokens: 1000, limit, mode });
     if (flags.get('all')) {
       const gp = resolveGlobalStoragePaths();
       const merged: Array<(typeof res.items)[number] & { scope: 'workspace' | 'global' }> = res.items.map((i) => ({
@@ -183,7 +184,7 @@ function cmdSearch(args: string[]): void {
       if (gp && fs.existsSync(gp.dbPath)) {
         const gDb = openDb(gp.dbPath);
         try {
-          const gRes = recall(gp.vaultDir, gDb, { query, maxTokens: 1000, limit, mode });
+          const gRes = await recallHybrid(gp.vaultDir, gDb, { query, maxTokens: 1000, limit, mode });
           for (const gi of gRes.items) merged.push({ ...gi, scope: 'global' as const });
         } finally {
           gDb.close();
@@ -201,7 +202,7 @@ function cmdSearch(args: string[]): void {
 
 function cmdBoot(args: string[]): void {
   const { flags, positionals } = parseFlags(args);
-  const ws = resolveWorkspace(positionals[0]);
+  const ws = resolveCliWorkspace(positionals[0]);
   const { vaultDir, dbPath } = resolveStoragePaths(ws);
   ensureVaultStructure(vaultDir);
   const db = openDb(dbPath);
@@ -221,11 +222,16 @@ function cmdBoot(args: string[]): void {
   }
 }
 
-function cmdRemember(args: string[]): void {
+async function cmdRemember(args: string[]): Promise<void> {
   const { flags, positionals } = parseFlags(args);
   const title = typeof flags.get('title') === 'string' ? (flags.get('title') as string) : '';
   const body = typeof flags.get('body') === 'string' ? (flags.get('body') as string) : '';
-  const type = (typeof flags.get('type') === 'string' ? (flags.get('type') as string) : 'decision') as MemoryType;
+  const rawType = typeof flags.get('type') === 'string' ? (flags.get('type') as string) : 'decision';
+  if (!Object.hasOwn(TYPE_TO_FOLDER, rawType)) {
+    console.error(`Invalid memory type: ${rawType}`);
+    process.exit(1);
+  }
+  const type = rawType as MemoryType;
   if (!title || !body) {
     console.error('Usage: agy-mem remember [workspace] --title "..." --type <type> --body "..."');
     process.exit(1);
@@ -235,6 +241,7 @@ function cmdRemember(args: string[]): void {
 
   const scope = flags.get('scope') === 'global' || flags.get('global') ? 'global' : 'workspace';
   const input = {
+    id: typeof flags.get('id') === 'string' ? (flags.get('id') as string) : undefined,
     title,
     type,
     body,
@@ -242,6 +249,8 @@ function cmdRemember(args: string[]): void {
     tags: splitCsv(flags.get('tags')),
     files: splitCsv(flags.get('files')),
     symbols: splitCsv(flags.get('symbols')),
+    links: splitCsv(flags.get('links')),
+    supersedes: typeof flags.get('supersedes') === 'string' ? (flags.get('supersedes') as string) : undefined,
     dedupe: (flags.get('dedupe') === 'update' ? 'update' : 'warn') as 'warn' | 'update',
   };
 
@@ -255,6 +264,10 @@ function cmdRemember(args: string[]): void {
     const gDb = openDb(gp.dbPath);
     try {
       const rec = remember(gp.vaultDir, gDb, gp.vaultDir, input);
+      if (isExternalEmbedConfigured()) {
+        const emb = await embedText(`${rec.title}\n${rec.body}`);
+        if (emb) upsertEmbedding(gDb, rec.id, emb.model, emb.vector, rec.content_hash);
+      }
       console.log(JSON.stringify({ saved: true, scope: 'global', id: rec.id, md_path: rec.md_path }, null, 2));
     } finally {
       gDb.close();
@@ -262,12 +275,16 @@ function cmdRemember(args: string[]): void {
     return;
   }
 
-  const ws = resolveWorkspace(positionals[0]);
+  const ws = resolveCliWorkspace(positionals[0]);
   const { vaultDir, dbPath } = resolveStoragePaths(ws);
   ensureVaultStructure(vaultDir);
   const db = openDb(dbPath);
   try {
     const rec = remember(ws, db, vaultDir, input);
+    if (isExternalEmbedConfigured()) {
+      const emb = await embedText(`${rec.title}\n${rec.body}`);
+      if (emb) upsertEmbedding(db, rec.id, emb.model, emb.vector, rec.content_hash);
+    }
     console.log(JSON.stringify({ saved: true, scope: 'workspace', id: rec.id, md_path: rec.md_path }, null, 2));
   } finally {
     db.close();
@@ -281,7 +298,7 @@ function cmdQuery(args: string[]): void {
     console.error('Usage: agy-mem query <target> [workspace] [--depth N]');
     process.exit(1);
   }
-  const ws = resolveWorkspace(positionals[1]);
+  const ws = resolveCliWorkspace(positionals[1]);
   const { dbPath } = resolveStoragePaths(ws);
   if (!fs.existsSync(dbPath)) {
     console.log(JSON.stringify({ initialized: false, workspace: ws, matchedFiles: [], matchedSymbols: [], fusedMemories: [] }, null, 2));
@@ -299,7 +316,7 @@ function cmdQuery(args: string[]): void {
 
 function cmdIndex(args: string[]): void {
   const { flags, positionals } = parseFlags(args);
-  const ws = resolveWorkspace(positionals[0]);
+  const ws = resolveCliWorkspace(positionals[0]);
   const { vaultDir, dbPath } = resolveStoragePaths(ws);
   ensureVaultStructure(vaultDir);
   const db = openDb(dbPath);
@@ -333,7 +350,7 @@ function cmdSync(args: string[]): void {
     return;
   }
 
-  const ws = resolveWorkspace(positionals[0]);
+  const ws = resolveCliWorkspace(positionals[0]);
   const { vaultDir, dbPath } = resolveStoragePaths(ws);
   ensureVaultStructure(vaultDir);
   const db = openDb(dbPath);
@@ -348,7 +365,7 @@ function cmdSync(args: string[]): void {
 
 async function cmdReindexEmbeddings(args: string[]): Promise<void> {
   const { flags, positionals } = parseFlags(args);
-  const ws = resolveWorkspace(positionals[0]);
+  const ws = resolveCliWorkspace(positionals[0]);
   const { dbPath } = resolveStoragePaths(ws);
   if (!fs.existsSync(dbPath)) {
     console.log(JSON.stringify({ initialized: false, workspace: ws }, null, 2));
@@ -364,7 +381,7 @@ async function cmdReindexEmbeddings(args: string[]): Promise<void> {
 }
 
 function cmdDoctor(wsArg?: string): void {
-  const ws = resolveWorkspace(wsArg);
+  const ws = resolveCliWorkspace(wsArg);
   const { vaultDir, dbPath } = resolveStoragePaths(ws);
   const pluginDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-mem');
   const nodeMajor = Number(process.versions.node.split('.')[0]);
@@ -395,17 +412,9 @@ function cmdDoctor(wsArg?: string): void {
 }
 
 function cmdConsolidate(args: string[]): void {
-  let days = 7;
-  let wsArg: string | undefined;
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--days' && args[i + 1]) {
-      days = Number(args[i + 1]) || 7;
-      i++;
-    } else if (!wsArg) {
-      wsArg = args[i];
-    }
-  }
-  const ws = resolveWorkspace(wsArg);
+  const { flags, positionals } = parseFlags(args);
+  const days = typeof flags.get('days') === 'string' ? Number(flags.get('days')) || 7 : 7;
+  const ws = resolveCliWorkspace(positionals[0]);
   const { vaultDir, dbPath } = resolveStoragePaths(ws);
   ensureVaultStructure(vaultDir);
   const db = openDb(dbPath);
@@ -420,14 +429,18 @@ function cmdConsolidate(args: string[]): void {
 function cmdOpenObsidian(args: string[]): void {
   const launch = args.includes('--launch');
   const wsArg = args.find((a) => !a.startsWith('--'));
-  const ws = resolveWorkspace(wsArg);
+  const ws = resolveCliWorkspace(wsArg);
   const { vaultDir } = resolveStoragePaths(ws);
   ensureVaultStructure(vaultDir);
   const uri = `obsidian://open?path=${encodeURIComponent(vaultDir)}`;
   console.log(JSON.stringify({ vaultDir, obsidianUri: uri }, null, 2));
   if (launch) {
     if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', uri], { detached: true, stdio: 'ignore' }).unref();
+      spawn('powershell.exe', ['-NoProfile', '-Command', 'Start-Process -FilePath $env:AGY_OBSIDIAN_URI'], {
+        detached: true,
+        stdio: 'ignore',
+        env: { ...process.env, AGY_OBSIDIAN_URI: uri },
+      }).unref();
     } else if (process.platform === 'darwin') {
       spawn('open', [uri], { detached: true, stdio: 'ignore' }).unref();
     } else {
@@ -438,18 +451,22 @@ function cmdOpenObsidian(args: string[]): void {
 
 async function main(): Promise<void> {
   const [, , cmd, ...rest] = process.argv;
+  if (!cmd || cmd === '--help' || cmd === '-h' || rest.includes('--help') || rest.includes('-h')) {
+    printHelp();
+    return;
+  }
   switch (cmd) {
     case 'boot':
       cmdBoot(rest);
       break;
     case 'remember':
-      cmdRemember(rest);
+      await cmdRemember(rest);
       break;
     case 'status':
       cmdStatus(rest);
       break;
     case 'search':
-      cmdSearch(rest);
+      await cmdSearch(rest);
       break;
     case 'query':
       cmdQuery(rest);
@@ -463,9 +480,11 @@ async function main(): Promise<void> {
     case 'reindex-embeddings':
       await cmdReindexEmbeddings(rest);
       break;
-    case 'doctor':
-      cmdDoctor(rest[0]);
+    case 'doctor': {
+      const { positionals } = parseFlags(rest);
+      cmdDoctor(positionals[0]);
       break;
+    }
     case 'consolidate':
       cmdConsolidate(rest);
       break;

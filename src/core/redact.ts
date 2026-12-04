@@ -5,11 +5,19 @@ export interface RedactResult {
 
 const REDACTION_RULES: Array<{ re: RegExp; replacer: string | ((...args: string[]) => string) }> = [
   {
-    re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+    re: /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/g,
     replacer: '<REDACTED_PRIVATE_KEY>',
   },
   {
-    re: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/g,
+    re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
+    replacer: '<REDACTED>',
+  },
+  {
+    re: /(?:(?<=[^A-Za-z0-9-])|^)sk-(?:proj-|ant-)[A-Za-z0-9_-]{20,}\b/g,
+    replacer: '<REDACTED>',
+  },
+  {
+    re: /\bsk-[A-Za-z0-9_-]{20,}\b/g,
     replacer: '<REDACTED>',
   },
   {
@@ -29,17 +37,32 @@ const REDACTION_RULES: Array<{ re: RegExp; replacer: string | ((...args: string[
     replacer: '<REDACTED>',
   },
   {
+    re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    replacer: '<REDACTED_JWT>',
+  },
+  {
     re: /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/g,
     replacer: 'Bearer <REDACTED>',
   },
   {
-    re: /((?:postgres|postgresql|mysql|mongodb|redis)(?:\+\w+)?:\/\/[^:\s/]+:)[^@\s]+(@)/gi,
+    re: /([a-z][a-z0-9+.-]*:\/\/[^:\s/]*:)[^@\s]+(@)/gi,
     replacer: '$1<REDACTED>$2',
   },
   {
-    re: /(\b(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|private_key)\s*[:=]\s*["']?)([^\s"'`,;]{6,})(["']?)/gi,
-    replacer: (_m: string, p1: string, val: string, p3: string) =>
-      val.startsWith('<REDACTED') ? _m : `${p1}<REDACTED>${p3}`,
+    re: /((?:[A-Za-z0-9_]*_)?(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|private_key)\s*[:=]\s*)(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([^\s"'`,;]{6,}))/gi,
+    replacer: (_m: string, p1: string, dq?: string, sq?: string, bare?: string) => {
+      const val = dq ?? sq ?? bare ?? '';
+      if (
+        val.startsWith('<REDACTED') ||
+        /^(?:true|false|null|undefined)$/i.test(val) ||
+        /^(?:\$\{|process\.env\.)/.test(val)
+      ) {
+        return _m;
+      }
+      if (dq !== undefined) return `${p1}"<REDACTED>"`;
+      if (sq !== undefined) return `${p1}'<REDACTED>'`;
+      return `${p1}<REDACTED>`;
+    },
   },
 ];
 

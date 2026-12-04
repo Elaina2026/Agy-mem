@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { normalizeRelPath, slugify } from './paths.js';
-import { ensureVaultStructure, sha256 } from './vault.js';
+import { codeNoteSlug, isInsideWorkspace, normalizeRelPath } from './paths.js';
+import { atomicWriteFileSync, ensureVaultStructure, sha256 } from './vault.js';
 
 export interface CodeSymbol {
   id: string;
@@ -357,10 +357,47 @@ interface TsAliasRule {
 }
 
 function stripJsonComments(raw: string): string {
-  return raw
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:])\/\/.*$/gm, '$1')
-    .replace(/,\s*([}\]])/g, '$1');
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      while (i + 1 < raw.length && raw[i + 1] !== '\n' && raw[i + 1] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < raw.length && /\s/.test(raw[j])) j++;
+      if (raw[j] === '}' || raw[j] === ']') {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
 }
 
 function readTsConfigMerged(
@@ -515,8 +552,18 @@ function extractCallEdges(
 
   for (const sym of targetSyms) {
     if (sym.name.length < 2) continue;
+    const dotIdx = sym.name.indexOf('.');
+    if (dotIdx > 0) {
+      const cls = sym.name.slice(0, dotIdx).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const method = sym.name.slice(dotIdx + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (!cls || !method) continue;
+      if (new RegExp(`(?:^|[^\\w$])${cls}(?:[^\\w$]|$)`).test(content) && new RegExp(`\\.${method}\\s*\\(`).test(content)) {
+        insEdge.run(sourceRel, sym.file_path, sym.name, 'calls');
+      }
+      continue;
+    }
     const escaped = sym.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const callRe = new RegExp(`\\b${escaped}\\s*\\(`);
+    const callRe = new RegExp(`(?:^|[^\\w$])${escaped}\\s*\\(`);
     if (callRe.test(content)) {
       insEdge.run(sourceRel, sym.file_path, sym.name, 'calls');
     }
@@ -539,10 +586,13 @@ function loadGitignoreMatcher(workspace: string): (relPath: string, isDir: boole
       if (!pat) continue;
       const baseNameOnly = !anchored && !pat.includes('/');
       const regexBody = pat
+        .replace(/\*{3,}/g, '**')
         .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*\//g, '<<<GLOBSTAR_SLASH>>>')
         .replace(/\*\*/g, '<<<GLOBSTAR>>>')
-        .replace(/\*/g, '[^/]*')
+        .replace(/\*+/g, '[^/]*')
         .replace(/\?/g, '[^/]')
+        .replace(/<<<GLOBSTAR_SLASH>>>/g, '(?:.*/)?')
         .replace(/<<<GLOBSTAR>>>/g, '.*');
       const re = baseNameOnly
         ? new RegExp(`^${regexBody}$`)
@@ -644,9 +694,26 @@ export function indexSingleFile(
   const absPath = path.isAbsolute(absOrRelPath)
     ? absOrRelPath
     : path.join(workspace, absOrRelPath);
-  if (!fs.existsSync(absPath)) return false;
+  if (!isInsideWorkspace(workspace, absPath)) return false;
   const relPath = normalizeRelPath(path.relative(workspace, absPath));
-  if (relPath.startsWith('..') || relPath.split('/').some((seg) => IGNORE_DIRS.has(seg))) {
+  if (!fs.existsSync(absPath)) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('DELETE FROM code_files WHERE path = ?').run(relPath);
+      db.prepare('DELETE FROM code_symbols WHERE file_path = ?').run(relPath);
+      db.prepare('DELETE FROM code_edges WHERE source_file = ? OR target_file = ?').run(relPath, relPath);
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+    return false;
+  }
+  if (relPath.split('/').some((seg) => IGNORE_DIRS.has(seg))) {
     return false;
   }
   const lang = detectLanguage(relPath);
@@ -713,7 +780,10 @@ export function exportCodeGraphVaultNotes(
   let written = 0;
 
   for (const f of files) {
-    const noteFile = `code-${slugify(f.path)}.md`;
+    let noteFile = `${codeNoteSlug(f.path)}.md`;
+    if (desiredNames.has(noteFile)) {
+      noteFile = `${noteFile.replace(/\.md$/, '')}-${sha256(f.path).slice(0, 8)}.md`;
+    }
     desiredNames.add(noteFile);
 
     const syms = db
@@ -754,12 +824,12 @@ export function exportCodeGraphVaultNotes(
       '',
       '## Imports (Dependencies)',
       ...(imports.length > 0
-        ? imports.map((imp) => `- [[code-${slugify(imp.target_file)}|${imp.target_file}]]`)
+        ? imports.map((imp) => `- [[${codeNoteSlug(imp.target_file)}|${imp.target_file}]]`)
         : ['- *(none)*']),
       '',
       '## Importers (Blast Radius)',
       ...(importers.length > 0
-        ? importers.map((imp) => `- [[code-${slugify(imp.source_file)}|${imp.source_file}]]`)
+        ? importers.map((imp) => `- [[${codeNoteSlug(imp.source_file)}|${imp.source_file}]]`)
         : ['- *(none)*']),
       '',
       '## Linked Memories',
@@ -774,7 +844,7 @@ export function exportCodeGraphVaultNotes(
       '',
     ];
 
-    fs.writeFileSync(path.join(codeGraphDir, noteFile), lines.join('\n'), 'utf8');
+    atomicWriteFileSync(path.join(codeGraphDir, noteFile), lines.join('\n'));
     written++;
   }
 
@@ -807,86 +877,163 @@ export function indexWorkspaceCodeGraph(
   const existingRows = db
     .prepare('SELECT path, mtime_ms, size FROM code_files')
     .all() as Array<{ path: string; mtime_ms: number; size: number }>;
-  const hasCallsEdges =
-    existingRows.length === 0 ||
-    Boolean(db.prepare("SELECT 1 FROM code_edges WHERE relation = 'calls' LIMIT 1").get());
-  const existingMap = hasCallsEdges
+  const verRow = db
+    .prepare("SELECT value FROM meta WHERE key = 'codegraph_schema_version'")
+    .get() as { value?: string } | undefined;
+  const schemaCurrent = existingRows.length === 0 || verRow?.value === '2';
+  const existingMap = schemaCurrent
     ? new Map(existingRows.map((r) => [r.path, r]))
     : new Map<string, { path: string; mtime_ms: number; size: number }>();
 
   let indexed = 0;
   let skipped = 0;
   let removed = 0;
-  const changedImports = new Map<string, { rawImports: string[]; content: string }>();
   const aliasRules = loadTsConfigAliases(workspace);
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    for (const relPath of relFiles) {
-      const absPath = path.join(workspace, relPath);
-      let stat: fs.Stats;
-      let content: string;
-      try {
-        stat = fs.statSync(absPath);
-        if (stat.size > MAX_FILE_SIZE) {
-          skipped++;
-          continue;
-        }
-        const prev = existingMap.get(relPath);
-        if (prev && prev.mtime_ms === stat.mtimeMs && prev.size === stat.size) {
-          skipped++;
-          continue;
-        }
-        content = fs.readFileSync(absPath, 'utf8');
-      } catch {
+  interface PreparedFile {
+    relPath: string;
+    lang: string;
+    content: string;
+    mtimeMs: number;
+    size: number;
+    extracted: ExtractedFileData;
+  }
+
+  const prepared: PreparedFile[] = [];
+  const addedFiles: string[] = [];
+  const skippedCandidates: Array<{ relPath: string; lang: string }> = [];
+
+  for (const relPath of relFiles) {
+    const absPath = path.join(workspace, relPath);
+    let stat: fs.Stats;
+    let content: string;
+    try {
+      stat = fs.statSync(absPath);
+      if (stat.size > MAX_FILE_SIZE) {
         skipped++;
         continue;
       }
-      const lang = detectLanguage(relPath)!;
-      const extracted = upsertFileAndSymbols(
-        db,
-        relPath,
-        lang,
-        content,
-        stat.mtimeMs,
-        stat.size,
-        false,
-      );
-      changedImports.set(relPath, { rawImports: extracted.rawImports, content });
-      indexed++;
-    }
-
-    for (const prev of existingRows) {
-      if (!allFilesSet.has(prev.path)) {
-        db.prepare('DELETE FROM code_files WHERE path = ?').run(prev.path);
-        db.prepare('DELETE FROM code_symbols WHERE file_path = ?').run(prev.path);
-        db.prepare('DELETE FROM code_edges WHERE source_file = ? OR target_file = ?').run(
-          prev.path,
-          prev.path,
-        );
-        removed++;
+      const prev = existingMap.get(relPath);
+      if (prev && prev.mtime_ms === stat.mtimeMs && prev.size === stat.size) {
+        skipped++;
+        const lang = detectLanguage(relPath);
+        if (lang) skippedCandidates.push({ relPath, lang });
+        continue;
       }
+      if (!prev) addedFiles.push(relPath);
+      content = fs.readFileSync(absPath, 'utf8');
+    } catch {
+      skipped++;
+      continue;
+    }
+    const lang = detectLanguage(relPath)!;
+    const extracted = extractCodeStructure(relPath, content, lang);
+    prepared.push({ relPath, lang, content, mtimeMs: stat.mtimeMs, size: stat.size, extracted });
+    indexed++;
+  }
+
+  const edgeRefreshQueue: Array<{ relPath: string; rawImports: string[]; content: string }> = prepared.map((p) => ({
+    relPath: p.relPath,
+    rawImports: p.extracted.rawImports,
+    content: p.content,
+  }));
+
+  if (addedFiles.length > 0 && skippedCandidates.length > 0) {
+    const addedSet = new Set(addedFiles);
+    for (const sc of skippedCandidates) {
+      try {
+        const content = fs.readFileSync(path.join(workspace, sc.relPath), 'utf8');
+        const extracted = extractCodeStructure(sc.relPath, content, sc.lang);
+        const hitsNew = extracted.rawImports.some((imp) => {
+          const target = resolveImportTarget(sc.relPath, imp, allFilesSet, aliasRules);
+          return target !== null && addedSet.has(target);
+        });
+        if (hitsNew) {
+          edgeRefreshQueue.push({ relPath: sc.relPath, rawImports: extracted.rawImports, content });
+        }
+      } catch {
+        // ignore unreadable skipped file
+      }
+    }
+  }
+
+  const removedPaths = existingRows.filter((prev) => !allFilesSet.has(prev.path)).map((prev) => prev.path);
+  removed = removedPaths.length;
+
+  const BATCH_SIZE = 100;
+  for (let i = 0; i < prepared.length; i += BATCH_SIZE) {
+    const chunk = prepared.slice(i, i + BATCH_SIZE);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const item of chunk) {
+        const loc = item.content.split(/\r?\n/).length;
+        const hash = sha256(item.content);
+        const now = new Date().toISOString();
+        db.prepare(`
+          INSERT INTO code_files (path, language, loc, mtime_ms, size, hash, churn, indexed_at)
+          VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+          ON CONFLICT(path) DO UPDATE SET
+            language = excluded.language,
+            loc = excluded.loc,
+            mtime_ms = excluded.mtime_ms,
+            size = excluded.size,
+            hash = excluded.hash,
+            indexed_at = excluded.indexed_at
+        `).run(item.relPath, item.lang, loc, item.mtimeMs, item.size, hash, now);
+        db.prepare('DELETE FROM code_symbols WHERE file_path = ?').run(item.relPath);
+        const insSym = db.prepare(`
+          INSERT INTO code_symbols (id, file_path, name, kind, line_start, line_end, signature, exported)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const s of item.extracted.symbols) {
+          insSym.run(s.id, s.file_path, s.name, s.kind, s.line_start, s.line_end, s.signature, s.exported);
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const remPath of removedPaths) {
+      db.prepare('DELETE FROM code_files WHERE path = ?').run(remPath);
+      db.prepare('DELETE FROM code_symbols WHERE file_path = ?').run(remPath);
+      db.prepare('DELETE FROM code_edges WHERE source_file = ? OR target_file = ?').run(remPath, remPath);
     }
 
     const insEdge = db.prepare(
       'INSERT OR IGNORE INTO code_edges (source_file, target_file, symbol_name, relation) VALUES (?, ?, ?, ?)',
     );
-    for (const [sourceRel, data] of changedImports) {
-      db.prepare('DELETE FROM code_edges WHERE source_file = ?').run(sourceRel);
+    for (const item of edgeRefreshQueue) {
+      db.prepare('DELETE FROM code_edges WHERE source_file = ?').run(item.relPath);
       const importedTargets: string[] = [];
-      for (const rawImp of data.rawImports) {
-        const target = resolveImportTarget(sourceRel, rawImp, allFilesSet, aliasRules);
-        if (target && target !== sourceRel) {
-          insEdge.run(sourceRel, target, '', 'imports');
+      for (const rawImp of item.rawImports) {
+        const target = resolveImportTarget(item.relPath, rawImp, allFilesSet, aliasRules);
+        if (target && target !== item.relPath) {
+          insEdge.run(item.relPath, target, '', 'imports');
           importedTargets.push(target);
         }
       }
-      extractCallEdges(db, sourceRel, data.content, importedTargets, insEdge);
+      extractCallEdges(db, item.relPath, item.content, importedTargets, insEdge);
     }
 
+    db.prepare(
+      "INSERT INTO meta (key, value) VALUES ('codegraph_schema_version', '2') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ).run();
     db.exec('COMMIT');
   } catch (err) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
     throw err;
   }
 
@@ -920,96 +1067,103 @@ export function queryCodeGraph(
   options?: { depth?: number },
 ): CodeGraphQueryResult {
   const depth = Math.max(1, Math.min(3, Math.round(options?.depth ?? 1)));
+  const escapeLike = (s: string) => s.replace(/[\\%_]/g, '\\$&');
   const normTarget = normalizeRelPath(target.trim());
-  const likePattern = `%${normTarget}%`;
+  const likePattern = `%${escapeLike(normTarget)}%`;
+  const rawTrim = target.trim();
+  const symLikePattern = `%${escapeLike(rawTrim)}%`;
 
   const fileRows = db
-    .prepare('SELECT path, language, loc, churn FROM code_files WHERE path = ? OR path LIKE ? ORDER BY length(path) ASC LIMIT 10')
+    .prepare("SELECT path, language, loc, churn FROM code_files WHERE path = ? OR path LIKE ? ESCAPE '\\' ORDER BY length(path) ASC LIMIT 10")
     .all(normTarget, likePattern) as Array<{ path: string; language: string; loc: number; churn: number }>;
 
   const matchedSymbols = db
-    .prepare('SELECT id, file_path, name, kind, line_start, line_end, signature, exported FROM code_symbols WHERE name = ? OR name LIKE ? LIMIT 20')
-    .all(target.trim(), `%${target.trim()}%`) as unknown as CodeSymbol[];
+    .prepare("SELECT id, file_path, name, kind, line_start, line_end, signature, exported FROM code_symbols WHERE name = ? OR name LIKE ? ESCAPE '\\' LIMIT 20")
+    .all(rawTrim, symLikePattern) as unknown as CodeSymbol[];
 
   const matchedFilePaths = new Set<string>(fileRows.map((f) => f.path));
   for (const s of matchedSymbols) {
     matchedFilePaths.add(s.file_path);
   }
 
-  const matchedFiles = Array.from(matchedFilePaths).slice(0, 8).map((filePath) => {
-    const info =
-      fileRows.find((f) => f.path === filePath) ||
-      (db.prepare('SELECT path, language, loc, churn FROM code_files WHERE path = ?').get(filePath) as {
-        path: string;
-        language: string;
-        loc: number;
-        churn: number;
-      });
-    const symbols = db
-      .prepare('SELECT id, file_path, name, kind, line_start, line_end, signature, exported FROM code_symbols WHERE file_path = ? ORDER BY line_start ASC')
-      .all(filePath) as unknown as CodeSymbol[];
-    const imports = (
-      db
-        .prepare("SELECT target_file FROM code_edges WHERE source_file = ? AND relation = 'imports'")
-        .all(filePath) as Array<{ target_file: string }>
-    ).map((r) => r.target_file);
-    const importers = (
-      db
-        .prepare("SELECT source_file FROM code_edges WHERE target_file = ? AND relation = 'imports'")
-        .all(filePath) as Array<{ source_file: string }>
-    ).map((r) => r.source_file);
-    const callers = (
-      db
-        .prepare("SELECT source_file AS file, symbol_name AS symbol FROM code_edges WHERE target_file = ? AND relation = 'calls'")
-        .all(filePath) as Array<{ file: string; symbol: string }>
-    );
-
-    let transitiveImporters: Array<{ file: string; hop: number }> | undefined;
-    if (depth >= 2 && importers.length > 0) {
-      const visited = new Set<string>([filePath, ...importers]);
-      let frontier = [...importers];
-      const collected: Array<{ file: string; hop: number }> = [];
-      const impStmt = db.prepare(
-        "SELECT source_file FROM code_edges WHERE target_file = ? AND relation = 'imports'",
-      );
-      for (let hop = 2; hop <= depth && frontier.length > 0 && collected.length < 50; hop++) {
-        const nextFrontier: string[] = [];
-        for (const f of frontier) {
-          const rows = impStmt.all(f) as Array<{ source_file: string }>;
-          for (const r of rows) {
-            if (!visited.has(r.source_file)) {
-              visited.add(r.source_file);
-              nextFrontier.push(r.source_file);
-              collected.push({ file: r.source_file, hop });
-              if (collected.length >= 50) break;
+  const matchedFiles = Array.from(matchedFilePaths)
+    .slice(0, 8)
+    .map((filePath) => {
+      const info =
+        fileRows.find((f) => f.path === filePath) ||
+        (db.prepare('SELECT path, language, loc, churn FROM code_files WHERE path = ?').get(filePath) as
+          | {
+              path: string;
+              language: string;
+              loc: number;
+              churn: number;
             }
-          }
-          if (collected.length >= 50) break;
-        }
-        frontier = nextFrontier;
-      }
-      if (collected.length > 0) {
-        transitiveImporters = collected;
-      }
-    }
+          | undefined);
+      if (!info) return null;
+      const symbols = db
+        .prepare('SELECT id, file_path, name, kind, line_start, line_end, signature, exported FROM code_symbols WHERE file_path = ? ORDER BY line_start ASC')
+        .all(filePath) as unknown as CodeSymbol[];
+      const imports = (
+        db
+          .prepare("SELECT target_file FROM code_edges WHERE source_file = ? AND relation = 'imports'")
+          .all(filePath) as Array<{ target_file: string }>
+      ).map((r) => r.target_file);
+      const importers = (
+        db
+          .prepare("SELECT source_file FROM code_edges WHERE target_file = ? AND relation = 'imports'")
+          .all(filePath) as Array<{ source_file: string }>
+      ).map((r) => r.source_file);
+      const callers = db
+        .prepare("SELECT source_file AS file, symbol_name AS symbol FROM code_edges WHERE target_file = ? AND relation = 'calls'")
+        .all(filePath) as Array<{ file: string; symbol: string }>;
 
-    return {
-      path: info.path,
-      language: info.language,
-      loc: info.loc,
-      churn: info.churn,
-      symbols,
-      imports,
-      importers,
-      callers,
-      ...(transitiveImporters ? { transitiveImporters } : {}),
-    };
-  });
+      let transitiveImporters: Array<{ file: string; hop: number }> | undefined;
+      if (depth >= 2 && importers.length > 0) {
+        const visited = new Set<string>([filePath, ...importers]);
+        let frontier = [...importers];
+        const collected: Array<{ file: string; hop: number }> = [];
+        const impStmt = db.prepare(
+          "SELECT source_file FROM code_edges WHERE target_file = ? AND relation = 'imports'",
+        );
+        for (let hop = 2; hop <= depth && frontier.length > 0 && collected.length < 50; hop++) {
+          const nextFrontier: string[] = [];
+          for (const f of frontier) {
+            const rows = impStmt.all(f) as Array<{ source_file: string }>;
+            for (const r of rows) {
+              if (!visited.has(r.source_file)) {
+                visited.add(r.source_file);
+                nextFrontier.push(r.source_file);
+                collected.push({ file: r.source_file, hop });
+                if (collected.length >= 50) break;
+              }
+            }
+            if (collected.length >= 50) break;
+          }
+          frontier = nextFrontier;
+        }
+        if (collected.length > 0) {
+          transitiveImporters = collected;
+        }
+      }
+
+      return {
+        path: info.path,
+        language: info.language,
+        loc: info.loc,
+        churn: info.churn,
+        symbols,
+        imports,
+        importers,
+        callers,
+        ...(transitiveImporters ? { transitiveImporters } : {}),
+      };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 
   // Fused memories: match edges to any matched file or matched symbol
   const edgeTargets = new Set<string>([
     normTarget,
-    target.trim(),
+    rawTrim,
     ...Array.from(matchedFilePaths),
     ...matchedSymbols.map((s) => s.name),
   ]);
@@ -1018,13 +1172,15 @@ export function queryCodeGraph(
     SELECT DISTINCT m.id, m.title, m.type, m.importance, m.status, m.md_path, m.body
     FROM memories m
     LEFT JOIN edges e ON e.source_id = m.id
-    WHERE m.status = 'active' AND (e.target_id = ? OR m.files_json LIKE ? OR m.symbols_json LIKE ?)
+    WHERE m.status = 'active' AND (e.target_id = ? OR m.files_json LIKE ? ESCAPE '\\' OR m.symbols_json LIKE ? ESCAPE '\\')
     ORDER BY m.importance DESC, m.updated_at DESC
     LIMIT 10
   `);
 
   for (const t of edgeTargets) {
-    const rows = memStmt.all(t, `%${t}%`, `%${t}%`) as Array<{
+    if (memoryMap.size >= 15) break;
+    const quotedLike = `%"${escapeLike(t)}"%`;
+    const rows = memStmt.all(t, quotedLike, quotedLike) as Array<{
       id: string;
       title: string;
       type: string;
@@ -1044,6 +1200,7 @@ export function queryCodeGraph(
           md_path: r.md_path,
           snippet: r.body.replace(/\s+/g, ' ').slice(0, 180),
         });
+        if (memoryMap.size >= 15) break;
       }
     }
   }

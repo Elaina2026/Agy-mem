@@ -41,9 +41,18 @@ function runMcpSession(
       stderr += c.toString('utf8');
     });
 
-    child.on('error', reject);
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`MCP server timed out after 15000ms: ${stderr}`));
+    }, 15_000);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
     child.on('close', (code) => {
-      if (code !== 0 && responses.length === 0) {
+      clearTimeout(timer);
+      if (code !== 0) {
         reject(new Error(`MCP server exited ${code}: ${stderr}`));
       } else {
         resolve(responses);
@@ -57,7 +66,7 @@ function runMcpSession(
   });
 }
 
-test('MCP stdio server exposes all 9 agymem_* tools and executes end-to-end', async () => {
+test('MCP stdio server exposes all 11 agymem_* tools and executes end-to-end', async () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-mcp-test-'));
   fs.writeFileSync(path.join(ws, 'app.ts'), 'export function bootApp() { return 1; }\n', 'utf8');
 
@@ -122,11 +131,23 @@ test('MCP stdio server exposes all 9 agymem_* tools and executes end-to-end', as
     ]);
 
     const listResp = responses.find((r) => r.id === 2) as { result: { tools: Array<{ name: string }> } };
-    assert.equal(listResp.result.tools.length, 11);
-    assert.ok(listResp.result.tools.some((t) => t.name === 'agymem_boot'));
-    assert.ok(listResp.result.tools.some((t) => t.name === 'agymem_get'));
-    assert.ok(listResp.result.tools.some((t) => t.name === 'agymem_consolidate'));
-    assert.ok(listResp.result.tools.some((t) => t.name === 'agymem_codegraph_query'));
+    const expectedTools = [
+      'agymem_boot',
+      'agymem_remember',
+      'agymem_recall',
+      'agymem_get',
+      'agymem_checkpoint',
+      'agymem_forget',
+      'agymem_consolidate',
+      'agymem_codegraph_index',
+      'agymem_codegraph_query',
+      'agymem_vault_sync',
+      'agymem_status',
+    ];
+    assert.equal(listResp.result.tools.length, expectedTools.length);
+    for (const toolName of expectedTools) {
+      assert.ok(listResp.result.tools.some((t) => t.name === toolName), `Missing tool ${toolName}`);
+    }
 
     const queryResp = responses.find((r) => r.id === 5) as {
       result: { content: Array<{ text: string }> };

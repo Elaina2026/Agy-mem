@@ -2,15 +2,64 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+const SCHEMA_VERSION = 2;
+
+export function foldFtsText(text: string): string {
+  return text.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+}
+
 export function openDb(dbPath: string): DatabaseSync {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
-  db.exec(`
-    PRAGMA busy_timeout = 5000;
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-  `);
+  db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+  const uvRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+  const userVersion = uvRow?.user_version ?? 0;
+
+  if (userVersion >= SCHEMA_VERSION) {
+    const jmRow = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
+    if (jmRow?.journal_mode?.toLowerCase() !== 'wal') {
+      db.exec('PRAGMA journal_mode = WAL;');
+    }
+    return db;
+  }
+
+  db.exec('PRAGMA journal_mode = WAL;');
   initSchema(db);
+
+  if (userVersion < 2) {
+    const hasMemories = Boolean(db.prepare('SELECT 1 FROM memories LIMIT 1').get());
+    if (hasMemories) {
+      db.exec('DELETE FROM memories_fts;');
+      const rows = db
+        .prepare('SELECT id, title, body, tags_json, files_json, symbols_json FROM memories')
+        .all() as Array<{
+          id: string;
+          title: string;
+          body: string;
+          tags_json: string;
+          files_json: string;
+          symbols_json: string;
+        }>;
+      const insFts = db.prepare(
+        'INSERT INTO memories_fts (id, title, body, tags, files, symbols) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      for (const r of rows) {
+        const tags = (JSON.parse(r.tags_json || '[]') as string[]).join(' ');
+        const files = (JSON.parse(r.files_json || '[]') as string[]).join(' ');
+        const symbols = (JSON.parse(r.symbols_json || '[]') as string[]).join(' ');
+        insFts.run(
+          r.id,
+          foldFtsText(r.title),
+          foldFtsText(r.body),
+          foldFtsText(tags),
+          foldFtsText(files),
+          foldFtsText(symbols),
+        );
+      }
+    }
+  }
+
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   return db;
 }
 
@@ -124,6 +173,11 @@ export function initSchema(db: DatabaseSync): void {
       PRIMARY KEY (conversation_id, memory_id)
     );
 
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_memories_type_status ON memories(type, status);
     CREATE INDEX IF NOT EXISTS idx_code_symbols_file ON code_symbols(file_path);
     CREATE INDEX IF NOT EXISTS idx_code_symbols_name ON code_symbols(name);
@@ -155,19 +209,23 @@ export function pruneOldEvents(db: DatabaseSync, retentionDays = 30): number {
   const res = db
     .prepare('DELETE FROM events WHERE flushed = 1 AND created_at < ?')
     .run(cutoff);
+  try {
+    db.prepare('DELETE FROM jit_warned WHERE created_at < ?').run(cutoff);
+  } catch {
+    // ignore if table absent
+  }
   return Number(res.changes);
 }
 
 export function sanitizeFtsQuery(raw: string): string {
   if (!raw) return '';
-  const cleaned = raw
+  const cleaned = foldFtsText(raw)
     .replace(/[^\p{L}\p{N}_]+/gu, ' ')
     .trim();
   if (!cleaned) return '';
-  const tokens = cleaned
-    .split(/\s+/)
-    .filter((t) => t.length >= 2)
-    .slice(0, 16);
+  const allTokens = cleaned.split(/\s+/).filter(Boolean);
+  const longTokens = allTokens.filter((t) => t.length >= 2).slice(0, 16);
+  const tokens = longTokens.length > 0 ? longTokens : allTokens.filter((t) => t.length >= 1).slice(0, 16);
   if (tokens.length === 0) return '';
   return tokens.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
 }

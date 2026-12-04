@@ -3,9 +3,9 @@ import path from 'node:path';
 import { indexSingleFile } from '../core/codegraph.js';
 import { openDb } from '../core/db.js';
 import { forgetMemory, remember } from '../core/memory.js';
-import { normalizeRelPath, rememberLastWorkspace, resolveStoragePaths } from '../core/paths.js';
+import { isInsideWorkspace, normalizeRelPath, rememberLastWorkspace, resolveStoragePaths } from '../core/paths.js';
 import { redactSecrets } from '../core/redact.js';
-import { appendSessionNote, sha256 } from '../core/vault.js';
+import { appendSessionNote, reattributeSessionLogMarkdown, sha256, withSessionNoteLock } from '../core/vault.js';
 import {
   appendHookDebugLog,
   HookBasePayload,
@@ -24,11 +24,11 @@ interface PostToolPayload extends HookBasePayload {
   };
 }
 
-const EDIT_TOOL_RE = /(write|edit|replace|create|patch|code_action|apply_edits)/i;
+const EDIT_TOOL_RE = /(write|edit|replace|create|patch|code_action|apply_edits|delete_file|rename_file)/i;
 const CMD_TOOL_RE = /(command|run_checks|check|test|exec|shell)/i;
-const READ_ONLY_RE = /^(read|view|list|search|grep)/i;
+const READ_ONLY_RE = /^(read|view|list|search|grep|command_status|send_command_input)/i;
 const PATH_ARG_KEYS = ['Path', 'path', 'TargetFile', 'AbsolutePath', 'file_path', 'filePath'];
-const NON_ZERO_EXIT_RE = /(?:exited with code [1-9]|exit status [1-9]|exit code [1-9]|\bFAILED\b|\bFAIL:)/i;
+const NON_ZERO_EXIT_RE = /(?:exited with code [1-9]|exit status [1-9]|exit code:?\s*[1-9]\d*|\bFAILED\b|\bFAIL:)/i;
 
 function extractTargetPaths(args: Record<string, unknown>): string[] {
   const out = new Set<string>();
@@ -72,7 +72,7 @@ function extractCheckpointId(payload: PostToolPayload): string | null {
 
 function extractCommandSummary(toolName: string, args: Record<string, unknown>): string {
   if (typeof args.CommandLine === 'string' && args.CommandLine.trim()) {
-    return args.CommandLine.trim().slice(0, 100);
+    return redactSecrets(args.CommandLine.trim()).text.slice(0, 100);
   }
   if (Array.isArray(args.commands) && args.commands.length > 0) {
     const labels = (args.commands as Array<Record<string, unknown>>)
@@ -80,7 +80,7 @@ function extractCommandSummary(toolName: string, args: Record<string, unknown>):
       .filter(Boolean)
       .slice(0, 3);
     if (labels.length > 0) {
-      return `${toolName}(${labels.join(', ')})`.slice(0, 100);
+      return redactSecrets(`${toolName}(${labels.join(', ')})`).text.slice(0, 100);
     }
   }
   return toolName;
@@ -137,13 +137,22 @@ function main(): void {
       return;
     }
 
-    const toolName = payload.toolCall.name;
-    const args = payload.toolCall.args || {};
+    let toolName = payload.toolCall.name;
+    let args = payload.toolCall.args || {};
+    if (toolName === 'call_mcp_tool' && typeof args.ToolName === 'string') {
+      toolName = args.ToolName;
+      args =
+        args.Arguments && typeof args.Arguments === 'object' && !Array.isArray(args.Arguments)
+          ? (args.Arguments as Record<string, unknown>)
+          : {};
+    }
     const sessionId = payload.conversationId || 'default';
     const now = new Date().toISOString();
-    const cmdErr = CMD_TOOL_RE.test(toolName) && !READ_ONLY_RE.test(toolName)
-      ? extractCommandErrorText(payload)
-      : null;
+    const isVerifyEdit = EDIT_TOOL_RE.test(toolName) && typeof args.verify === 'string' && args.verify.trim().length > 0;
+    const cmdErr =
+      (CMD_TOOL_RE.test(toolName) || isVerifyEdit) && !READ_ONLY_RE.test(toolName)
+        ? extractCommandErrorText(payload)
+        : null;
 
     appendHookDebugLog(rootDir, {
       ts: now,
@@ -161,30 +170,81 @@ function main(): void {
         (toolName === 'call_mcp_tool' && args.ToolName === 'agymem_checkpoint');
 
       if (isCheckpointTool && sessionId !== 'default') {
-        const cpId = extractCheckpointId(payload);
-        if (cpId) {
-          db.prepare("UPDATE checkpoints SET session_id = ? WHERE id = ? AND session_id = 'default'").run(
-            sessionId,
-            cpId,
-          );
+        let cpId = extractCheckpointId(payload);
+        let cpCreatedAt = now;
+        if (!cpId) {
+          const cutoff = new Date(Date.now() - 15_000).toISOString();
+          const recentDefault = db
+            .prepare("SELECT id, created_at FROM checkpoints WHERE session_id = 'default' AND created_at >= ? ORDER BY created_at DESC LIMIT 1")
+            .get(cutoff) as { id: string; created_at: string } | undefined;
+          if (recentDefault) {
+            cpId = recentDefault.id;
+            cpCreatedAt = recentDefault.created_at;
+          }
+        } else {
+          const cpRow = db
+            .prepare('SELECT created_at FROM checkpoints WHERE id = ?')
+            .get(cpId) as { created_at: string } | undefined;
+          if (cpRow?.created_at) cpCreatedAt = cpRow.created_at;
         }
-        const pending = db
-          .prepare('SELECT id, event_type, summary FROM events WHERE session_id = ? AND flushed = 0 ORDER BY id ASC LIMIT 30')
-          .all(sessionId) as Array<{ id: number; event_type: string; summary: string }>;
-        if (pending.length > 0) {
-          const dateStr = now.slice(0, 10);
-          const lines = [
-            `### Turn Activity (${now})`,
-            ...pending.map((ev) => `- \`${ev.event_type}\` ${ev.summary}`),
-          ];
-          appendSessionNote(vaultDir, dateStr, lines.join('\n'));
-          const mark = db.prepare('UPDATE events SET flushed = 1 WHERE id = ?');
-          for (const ev of pending) mark.run(ev.id);
+
+        const dateStr = now.slice(0, 10);
+        const cpDateStr = cpCreatedAt.slice(0, 10);
+        withSessionNoteLock(vaultDir, dateStr, () => {
+          let began = false;
+          try {
+            db.exec('BEGIN IMMEDIATE');
+            began = true;
+            if (cpId) {
+              db.prepare("UPDATE checkpoints SET session_id = ? WHERE id = ? AND session_id = 'default'").run(
+                sessionId,
+                cpId,
+              );
+              if (cpDateStr === dateStr) {
+                reattributeSessionLogMarkdown(vaultDir, cpDateStr, cpId, sessionId, { alreadyLocked: true });
+              }
+            }
+            const pending = db
+              .prepare('SELECT id, event_type, summary FROM events WHERE session_id = ? AND flushed = 0 ORDER BY id ASC')
+              .all(sessionId) as Array<{ id: number; event_type: string; summary: string }>;
+            if (pending.length > 0) {
+              const maxId = pending[pending.length - 1].id;
+              const lines = [
+                `### Turn Activity (${now})`,
+                ...pending.map((ev) => `- \`${ev.event_type}\` ${ev.summary}`),
+              ];
+              appendSessionNote(vaultDir, dateStr, lines.join('\n'), { alreadyLocked: true });
+              db.prepare('UPDATE events SET flushed = 1 WHERE session_id = ? AND flushed = 0 AND id <= ?').run(
+                sessionId,
+                maxId,
+              );
+            }
+            db.exec('COMMIT');
+            began = false;
+          } catch (err) {
+            if (began) {
+              try {
+                db.exec('ROLLBACK');
+              } catch {
+                // ignore
+              }
+            }
+            throw err;
+          }
+        });
+        if (cpId && cpDateStr !== dateStr) {
+          reattributeSessionLogMarkdown(vaultDir, cpDateStr, cpId, sessionId);
         }
       } else if (toolName === 'update_steps' && Array.isArray(args.steps) && args.steps.length > 0) {
         const steps = args.steps as Array<{ title?: unknown; status?: unknown }>;
         const checklistMd = steps.map(formatStepLine).join('\n');
         const cleanConv = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'default';
+        const existingActive = db
+          .prepare(
+            "SELECT id, title FROM memories WHERE type = 'task' AND status = 'active' AND session_id = ? AND id LIKE ? ORDER BY updated_at DESC LIMIT 1",
+          )
+          .get(sessionId, `task_${cleanConv}_%`) as { id: string; title: string } | undefined;
+
         const rawGoal =
           typeof payload.lastUserInput === 'string' && payload.lastUserInput.trim()
             ? payload.lastUserInput.replace(/\s+/g, ' ').trim().slice(0, 70)
@@ -192,11 +252,12 @@ function main(): void {
               ? steps[0].title.trim().slice(0, 70)
               : 'Session Tasks';
         const taskHash = sha256(rawGoal).slice(0, 6);
-        const taskId = `task_${cleanConv}_${taskHash}`;
+        const taskId = existingActive?.id || `task_${cleanConv}_${taskHash}`;
+        const taskTitle = existingActive?.title || `Tasks: ${rawGoal}`;
 
         remember(workspace, db, vaultDir, {
           id: taskId,
-          title: `Tasks: ${rawGoal}`,
+          title: taskTitle,
           type: 'task',
           body: checklistMd,
           importance: 4,
@@ -210,27 +271,37 @@ function main(): void {
         if (allFinished) {
           forgetMemory(workspace, db, vaultDir, { id: taskId, status: 'resolved' });
         }
-      } else if (EDIT_TOOL_RE.test(toolName) && !READ_ONLY_RE.test(toolName)) {
-        const targets = extractTargetPaths(args);
-        const insEv = db.prepare(
-          'INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, ?, ?, ?, 0, ?)',
-        );
-        for (const targetRaw of targets) {
-          const absTarget = path.isAbsolute(targetRaw)
-            ? targetRaw
-            : path.join(workspace, targetRaw);
-          const relTarget = normalizeRelPath(path.relative(workspace, absTarget));
-          if (!relTarget.startsWith('..') && !relTarget.startsWith('.agy-mem/')) {
-            indexSingleFile(workspace, absTarget, db, true);
-            insEv.run(sessionId, 'file_edit', relTarget, `${toolName}: ${relTarget}`, now);
+      } else {
+        if (EDIT_TOOL_RE.test(toolName) && !READ_ONLY_RE.test(toolName)) {
+          const baseCwd =
+            typeof args.cwd === 'string' && args.cwd.trim() && isInsideWorkspace(workspace, path.resolve(args.cwd.trim()))
+              ? path.resolve(args.cwd.trim())
+              : workspace;
+          const targets = extractTargetPaths(args);
+          const insEv = db.prepare(
+            'INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, ?, ?, ?, 0, ?)',
+          );
+          for (const targetRaw of targets) {
+            const absTarget = path.isAbsolute(targetRaw)
+              ? targetRaw
+              : path.join(baseCwd, targetRaw);
+            if (isInsideWorkspace(workspace, absTarget)) {
+              const relTarget = normalizeRelPath(path.relative(workspace, absTarget));
+              if (!relTarget.toLowerCase().startsWith('.agy-mem/')) {
+                indexSingleFile(workspace, absTarget, db, true);
+                insEv.run(sessionId, 'file_edit', relTarget, `${toolName}: ${relTarget}`, now);
+              }
+            }
           }
         }
-      } else if (cmdErr) {
-        const cmd = extractCommandSummary(toolName, args);
-        const safeSummary = redactSecrets(`${cmd} -> ${cmdErr.slice(0, 120)}`).text;
-        db.prepare(
-          'INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, ?, NULL, ?, 0, ?)',
-        ).run(sessionId, 'cmd_error', safeSummary, now);
+        if (cmdErr) {
+          const cmd = extractCommandSummary(toolName, args);
+          const safeErr = redactSecrets(cmdErr).text.slice(0, 120);
+          const safeSummary = redactSecrets(`${cmd} -> ${safeErr}`).text;
+          db.prepare(
+            'INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, ?, NULL, ?, 0, ?)',
+          ).run(sessionId, 'cmd_error', safeSummary, now);
+        }
       }
     } finally {
       db.close();

@@ -1,38 +1,55 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { indexWorkspaceCodeGraph } from '../core/codegraph.js';
 import { openDb } from '../core/db.js';
 import { resolveStoragePaths, resolveWorkspace } from '../core/paths.js';
-import { ensureVaultStructure, rebuildHomeMoc, syncVaultToDb } from '../core/vault.js';
+import { ensureVaultStructure, isPidDead, rebuildHomeMoc, syncVaultToDb } from '../core/vault.js';
 import { appendHookDebugLog } from './common.js';
 
 const LOCK_TTL_MS = 10 * 60 * 1000;
 
-function acquireAtomicLock(lockPath: string): boolean {
+function acquireAtomicLock(lockPath: string): string | null {
+  const token = `${process.pid}:${crypto.randomBytes(4).toString('hex')}`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
       try {
-        fs.writeFileSync(fd, `${process.pid}\n${new Date().toISOString()}\n`, 'utf8');
+        fs.writeFileSync(fd, `${token}\n${new Date().toISOString()}\n`, 'utf8');
       } finally {
         fs.closeSync(fd);
       }
-      return true;
+      return token;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== 'EEXIST') throw err;
       try {
         const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs < LOCK_TTL_MS) {
-          return false;
+        const ageMs = Date.now() - stat.mtimeMs;
+        let isStale = ageMs >= LOCK_TTL_MS;
+        if (!isStale && ageMs > 100) {
+          const raw = fs.readFileSync(lockPath, 'utf8');
+          const m = raw.match(/^(\d+):/);
+          if (m && isPidDead(Number(m[1]))) {
+            isStale = true;
+          }
         }
-        fs.unlinkSync(lockPath);
+        if (!isStale) {
+          return null;
+        }
+        const stalePath = `${lockPath}.stale-${crypto.randomBytes(3).toString('hex')}`;
+        fs.renameSync(lockPath, stalePath);
+        try {
+          fs.unlinkSync(stalePath);
+        } catch {
+          // ignore
+        }
       } catch {
-        return false;
+        return null;
       }
     }
   }
-  return false;
+  return null;
 }
 
 function main(): void {
@@ -40,7 +57,7 @@ function main(): void {
   if (!rawWs) return;
 
   let lockPath = '';
-  let lockOwned = false;
+  let lockToken: string | null = null;
   let rootDir = '';
   try {
     const workspace = resolveWorkspace(rawWs);
@@ -50,8 +67,8 @@ function main(): void {
     fs.mkdirSync(rootDir, { recursive: true });
     lockPath = path.join(rootDir, 'index.lock');
 
-    lockOwned = acquireAtomicLock(lockPath);
-    if (!lockOwned) return;
+    lockToken = acquireAtomicLock(lockPath);
+    if (!lockToken) return;
 
     ensureVaultStructure(vaultDir);
     const db = openDb(dbPath);
@@ -71,9 +88,14 @@ function main(): void {
       });
     }
   } finally {
-    if (lockOwned && lockPath) {
+    if (lockToken && lockPath) {
       try {
-        if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+        if (fs.existsSync(lockPath)) {
+          const firstLine = fs.readFileSync(lockPath, 'utf8').split(/\r?\n/)[0]?.trim();
+          if (firstLine === lockToken) {
+            fs.unlinkSync(lockPath);
+          }
+        }
       } catch {
         // ignore
       }

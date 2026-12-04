@@ -78,7 +78,7 @@ test('recall pre-filters candidates and still finds FTS5 match + pinned note amo
       title: 'Global Pin Invariant',
       type: 'pin',
       body: 'Always validate input boundaries.',
-      importance: 5,
+      importance: 1,
     });
     const target = remember(ws, db, vaultDir, {
       title: 'Rare Needle Decision',
@@ -95,7 +95,7 @@ test('recall pre-filters candidates and still finds FTS5 match + pinned note amo
         tags_json, files_json, symbols_json, links_json,
         supersedes, session_id, md_path, content_hash,
         file_mtime_ms, file_size, access_count, created_at, updated_at, last_accessed_at
-      ) VALUES (?, ?, 'lesson', ?, 4, 'active', '[]', '[]', '[]', '[]', NULL, NULL, ?, 'h', 0, 0, 0, ?, ?, ?)
+      ) VALUES (?, ?, 'lesson', ?, 5, 'active', '[]', '[]', '[]', '[]', NULL, NULL, ?, 'h', 0, 0, 0, ?, ?, ?)
     `);
     const insFts = db.prepare(
       "INSERT INTO memories_fts (id, title, body, tags, files, symbols) VALUES (?, ?, ?, '', '', '')",

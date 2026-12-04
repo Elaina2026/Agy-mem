@@ -19,7 +19,7 @@ import {
   remember,
   saveCheckpoint,
 } from '../src/core/memory.js';
-import { resolveStoragePaths } from '../src/core/paths.js';
+import { resolveCliWorkspace, resolveStoragePaths, resolveWorkspace } from '../src/core/paths.js';
 import { ensureVaultStructure, syncVaultToDb } from '../src/core/vault.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -53,9 +53,18 @@ function runMcpSession(
       stderr += chunk.toString('utf8');
     });
 
-    child.on('error', reject);
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`MCP server timed out after 15000ms: ${stderr}`));
+    }, 15_000);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
     child.on('close', (code) => {
-      if (code !== 0 && responses.length === 0) {
+      clearTimeout(timer);
+      if (code !== 0) {
         reject(new Error(`MCP server exited ${code}: ${stderr}`));
         return;
       }
@@ -388,6 +397,8 @@ test('v2.4 Upgrade: Embeddings lifecycle (candidate inclusion >120, orphan clean
 
 test('v2.4 Upgrade: CLI commands for Swarm Workers & PostToolUse batch/check events', () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-v24-cli-'));
+  const pluginDataTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-v24-pd-'));
+  const hookEnv = { ...process.env, PLUGIN_DATA: pluginDataTmp };
   try {
     fs.writeFileSync(path.join(ws, 'a.ts'), 'export const a = 1;\n', 'utf8');
     fs.writeFileSync(path.join(ws, 'b.ts'), "import { a } from './a';\nexport const b = a + 1;\n", 'utf8');
@@ -410,28 +421,28 @@ test('v2.4 Upgrade: CLI commands for Swarm Workers & PostToolUse batch/check eve
         '--files',
         'a.ts',
       ],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: hookEnv },
     );
     assert.equal(JSON.parse(remOut).saved, true);
 
     const idxOut = execFileSync(
       process.execPath,
       ['--no-warnings', cliJs, 'index', ws, '--no-vault'],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: hookEnv },
     );
     assert.equal(JSON.parse(idxOut).totalFiles, 2);
 
     const queryOut = execFileSync(
       process.execPath,
       ['--no-warnings', cliJs, 'query', 'a.ts', ws, '--depth', '2'],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: hookEnv },
     );
     assert.ok(JSON.parse(queryOut).matchedFiles[0].importers.includes('b.ts'));
 
     const bootOut = execFileSync(
       process.execPath,
       ['--no-warnings', cliJs, 'boot', ws, '--goal', 'Swarm note'],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: hookEnv },
     );
     assert.match(bootOut, /Agy-mem Briefing/);
     assert.match(bootOut, /Swarm note/);
@@ -446,6 +457,7 @@ test('v2.4 Upgrade: CLI commands for Swarm Workers & PostToolUse batch/check eve
           args: { edits: [{ path: 'a.ts' }, { path: 'b.ts' }] },
         },
       }),
+      env: hookEnv,
       encoding: 'utf8',
     });
 
@@ -459,6 +471,7 @@ test('v2.4 Upgrade: CLI commands for Swarm Workers & PostToolUse batch/check eve
         },
         toolResult: 'Unit tests FAILED with exit code 1',
       }),
+      env: hookEnv,
       encoding: 'utf8',
     });
 
@@ -479,5 +492,36 @@ test('v2.4 Upgrade: CLI commands for Swarm Workers & PostToolUse batch/check eve
     }
   } finally {
     fs.rmSync(ws, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(pluginDataTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('F-01: resolveCliWorkspace prefers project cwd over last-workspace.json and ignores deleted dirs', () => {
+  const wsA = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-f01-a-'));
+  const wsB = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-f01-b-'));
+  const pd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-f01-pd-'));
+  const prevPd = process.env.PLUGIN_DATA;
+  const prevCwd = process.cwd();
+  try {
+    process.env.PLUGIN_DATA = pd;
+    fs.writeFileSync(path.join(pd, 'last-workspace.json'), JSON.stringify({ workspace: wsA }), 'utf8');
+
+    process.chdir(wsB);
+    assert.equal(path.resolve(resolveCliWorkspace()), path.resolve(wsB));
+
+    // MCP resolveWorkspace with neutral cwd (homedir) still falls back to valid last-workspace.json
+    process.chdir(os.homedir());
+    assert.equal(path.resolve(resolveWorkspace()), path.resolve(wsA));
+
+    // Deleted wsA in last-workspace.json is ignored
+    fs.rmSync(wsA, { recursive: true, force: true });
+    assert.equal(path.resolve(resolveWorkspace()), path.resolve(os.homedir()));
+  } finally {
+    process.chdir(prevCwd);
+    if (prevPd === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPd;
+    fs.rmSync(wsA, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(wsB, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(pd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

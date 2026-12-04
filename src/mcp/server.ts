@@ -26,7 +26,28 @@ import {
   MemoryType,
   rebuildHomeMoc,
   syncVaultToDb,
+  TYPE_TO_FOLDER,
 } from '../core/vault.js';
+
+function validateMemoryType(raw: unknown, fallback: MemoryType): MemoryType {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw !== 'string' || !Object.hasOwn(TYPE_TO_FOLDER, raw)) {
+    throw new Error(`Invalid memory type: ${String(raw)}`);
+  }
+  return raw as MemoryType;
+}
+
+function filterStringArray(val: unknown): string[] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  return val.filter((x): x is string => typeof x === 'string');
+}
+
+function requireNonEmptyText(val: unknown, field: string): string {
+  if (typeof val !== 'string' || !val.trim()) {
+    throw new Error(`${field} is required and must be a non-empty string`);
+  }
+  return val;
+}
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -293,22 +314,47 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
   if (!globalPaths) {
     throw new Error('Global memory is disabled via AGYMEM_DISABLE_GLOBAL=1');
   }
+
+  const isReadOnlyGlobal = name === 'agymem_recall' || name === 'agymem_get' || name === 'agymem_status';
+  if (isReadOnlyGlobal && !fs.existsSync(globalPaths.dbPath)) {
+    if (name === 'agymem_recall') {
+      return JSON.stringify({ scope: 'global', initialized: false, items: [], totalTokens: 0 }, null, 2);
+    }
+    if (name === 'agymem_get') {
+      return JSON.stringify({ scope: 'global', initialized: false, items: [] }, null, 2);
+    }
+    return JSON.stringify(
+      {
+        scope: 'global',
+        initialized: false,
+        vaultDir: globalPaths.vaultDir,
+        dbPath: globalPaths.dbPath,
+        memories: { active: 0, total: 0 },
+      },
+      null,
+      2,
+    );
+  }
+
   ensureVaultStructure(globalPaths.vaultDir);
   const gDb = openDb(globalPaths.dbPath);
 
   try {
     switch (name) {
       case 'agymem_remember': {
+        const title = requireNonEmptyText(args.title, 'title');
+        const body = requireNonEmptyText(args.body, 'body');
+        const type = validateMemoryType(args.type, 'pin');
         const rec = remember(globalPaths.vaultDir, gDb, globalPaths.vaultDir, {
           id: typeof args.id === 'string' ? args.id : undefined,
-          title: String(args.title || ''),
-          type: String(args.type || 'pin') as MemoryType,
-          body: String(args.body || ''),
+          title,
+          type,
+          body,
           importance: typeof args.importance === 'number' ? args.importance : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
-          files: Array.isArray(args.files) ? (args.files as string[]) : undefined,
-          symbols: Array.isArray(args.symbols) ? (args.symbols as string[]) : undefined,
-          links: Array.isArray(args.links) ? (args.links as string[]) : undefined,
+          tags: filterStringArray(args.tags),
+          files: filterStringArray(args.files),
+          symbols: filterStringArray(args.symbols),
+          links: filterStringArray(args.links),
           supersedes: typeof args.supersedes === 'string' ? args.supersedes : undefined,
           session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
           dedupe: args.dedupe === 'update' ? 'update' : 'warn',
@@ -407,6 +453,86 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
 
   const workspace = resolveWorkspace(typeof args.workspace === 'string' ? args.workspace : undefined);
   const { vaultDir, dbPath } = resolveStoragePaths(workspace);
+
+  const isReadOnly =
+    name === 'agymem_recall' ||
+    name === 'agymem_get' ||
+    name === 'agymem_codegraph_query' ||
+    name === 'agymem_status';
+
+  if (isReadOnly && !fs.existsSync(dbPath)) {
+    if (name === 'agymem_recall') {
+      if (args.scope === 'all') {
+        const gp = resolveGlobalStoragePaths();
+        if (gp && fs.existsSync(gp.dbPath)) {
+          const gDb = openDb(gp.dbPath);
+          try {
+            const gRes = await recallHybrid(gp.vaultDir, gDb, {
+              query: typeof args.query === 'string' ? args.query : undefined,
+              type: args.type !== undefined ? validateMemoryType(args.type, 'decision') : undefined,
+              tags: filterStringArray(args.tags),
+              file: typeof args.file === 'string' ? args.file : undefined,
+              symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
+              status: typeof args.status === 'string' ? (args.status as MemoryStatus) : undefined,
+              mode: args.mode === 'full' ? 'full' : 'compact',
+              branch: typeof args.branch === 'string' ? args.branch : undefined,
+              limit: typeof args.limit === 'number' ? args.limit : undefined,
+              maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
+            });
+            return JSON.stringify(
+              {
+                scope: 'all',
+                items: gRes.items.map((i) => ({ ...i, scope: 'global' as const })),
+                totalTokens: gRes.totalTokens,
+              },
+              null,
+              2,
+            );
+          } finally {
+            gDb.close();
+          }
+        }
+        return JSON.stringify({ scope: 'all', initialized: false, items: [], totalTokens: 0 }, null, 2);
+      }
+      return JSON.stringify({ initialized: false, workspace, items: [], totalTokens: 0 }, null, 2);
+    }
+    if (name === 'agymem_get') {
+      return JSON.stringify({ initialized: false, workspace, items: [] }, null, 2);
+    }
+    if (name === 'agymem_codegraph_query') {
+      return JSON.stringify(
+        {
+          initialized: false,
+          workspace,
+          target: String(args.target || ''),
+          matchedFiles: [],
+          matchedSymbols: [],
+          fusedMemories: [],
+        },
+        null,
+        2,
+      );
+    }
+    return JSON.stringify(
+      {
+        initialized: false,
+        workspace,
+        vaultDir,
+        dbPath,
+        memories: { active: 0, total: 0 },
+        codegraph: { files: 0, symbols: 0, edges: 0 },
+        checkpoints: 0,
+        unflushedEvents: 0,
+      },
+      null,
+      2,
+    );
+  }
+
+  if (!fs.existsSync(workspace) || !fs.statSync(workspace).isDirectory()) {
+    throw new Error(`Workspace directory does not exist: ${workspace}`);
+  }
+
   ensureVaultStructure(vaultDir);
   const db = openDb(dbPath);
 
@@ -416,21 +542,24 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
         syncVaultToDb(vaultDir, db);
         return buildBootBriefing(workspace, db, vaultDir, {
           goal: typeof args.goal === 'string' ? args.goal : undefined,
-          files: Array.isArray(args.files) ? (args.files as string[]) : undefined,
+          files: filterStringArray(args.files),
           maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
         });
       }
       case 'agymem_remember': {
+        const title = requireNonEmptyText(args.title, 'title');
+        const body = requireNonEmptyText(args.body, 'body');
+        const type = validateMemoryType(args.type, 'decision');
         const rec = remember(workspace, db, vaultDir, {
           id: typeof args.id === 'string' ? args.id : undefined,
-          title: String(args.title || ''),
-          type: String(args.type || 'decision') as MemoryType,
-          body: String(args.body || ''),
+          title,
+          type,
+          body,
           importance: typeof args.importance === 'number' ? args.importance : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
-          files: Array.isArray(args.files) ? (args.files as string[]) : undefined,
-          symbols: Array.isArray(args.symbols) ? (args.symbols as string[]) : undefined,
-          links: Array.isArray(args.links) ? (args.links as string[]) : undefined,
+          tags: filterStringArray(args.tags),
+          files: filterStringArray(args.files),
+          symbols: filterStringArray(args.symbols),
+          links: filterStringArray(args.links),
           supersedes: typeof args.supersedes === 'string' ? args.supersedes : undefined,
           session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
           dedupe: args.dedupe === 'update' ? 'update' : 'warn',
@@ -505,16 +634,6 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
       }
       case 'agymem_get': {
         const ids = Array.isArray(args.ids) ? (args.ids as string[]) : [];
-        if (args.scope === 'global') {
-          const gp = resolveGlobalStoragePaths();
-          if (!gp) return JSON.stringify({ items: [] }, null, 2);
-          const gDb = openDb(gp.dbPath);
-          try {
-            return JSON.stringify({ items: getMemoriesByIds(gDb, ids) }, null, 2);
-          } finally {
-            gDb.close();
-          }
-        }
         return JSON.stringify({ items: getMemoriesByIds(db, ids) }, null, 2);
       }
       case 'agymem_checkpoint': {
@@ -549,10 +668,14 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
         return JSON.stringify(res, null, 2);
       }
       case 'agymem_codegraph_index': {
+        const maxVaultNotes =
+          typeof args.maxVaultNotes === 'number' && Number.isFinite(args.maxVaultNotes)
+            ? Math.max(0, Math.round(args.maxVaultNotes))
+            : undefined;
         const res = indexWorkspaceCodeGraph(workspace, db, {
           exportVaultNotes: args.exportVaultNotes !== false,
           vaultDir,
-          maxVaultNotes: typeof args.maxVaultNotes === 'number' ? args.maxVaultNotes : undefined,
+          maxVaultNotes,
         });
         rebuildHomeMoc(vaultDir, db);
         return JSON.stringify(res, null, 2);
@@ -602,15 +725,27 @@ const rl = readline.createInterface({
   crlfDelay: Infinity,
 });
 
-rl.on('line', async (line) => {
+async function processLine(line: string): Promise<void> {
   const trimmed = line.trim();
   if (!trimmed) return;
 
-  let req: JsonRpcRequest;
+  let parsed: unknown;
   try {
-    req = JSON.parse(trimmed) as JsonRpcRequest;
+    parsed = JSON.parse(trimmed);
   } catch (err) {
     process.stderr.write(`[agy-mem] Invalid JSON-RPC line: ${String(err)}\n`);
+    sendError(null, -32700, 'Parse error');
+    return;
+  }
+
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    sendError(null, -32600, 'Invalid Request');
+    return;
+  }
+
+  const req = parsed as JsonRpcRequest;
+  if (typeof req.method !== 'string' || !req.method) {
+    sendError(req.id ?? null, -32600, 'Invalid Request');
     return;
   }
 
@@ -647,10 +782,10 @@ rl.on('line', async (line) => {
   }
 
   if (req.method === 'tools/call') {
-    const params = req.params || {};
+    const params = req.params && typeof req.params === 'object' ? req.params : {};
     const toolName = typeof params.name === 'string' ? params.name : '';
     const args =
-      params.arguments && typeof params.arguments === 'object'
+      params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
         ? (params.arguments as Record<string, unknown>)
         : {};
     try {
@@ -669,4 +804,13 @@ rl.on('line', async (line) => {
   }
 
   sendError(req.id, -32601, `Method not found: ${req.method}`);
+}
+
+let lineQueue: Promise<void> = Promise.resolve();
+rl.on('line', (line) => {
+  lineQueue = lineQueue
+    .then(() => processLine(line))
+    .catch((err) => {
+      process.stderr.write(`[agy-mem] Unhandled request error: ${String(err)}\n`);
+    });
 });

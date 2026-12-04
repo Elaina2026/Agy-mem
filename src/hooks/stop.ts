@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import { openDb, pruneOldEvents } from '../core/db.js';
 import { saveCheckpoint } from '../core/memory.js';
 import { resolveStoragePaths } from '../core/paths.js';
-import { appendSessionNote } from '../core/vault.js';
+import { redactSecrets } from '../core/redact.js';
+import { appendSessionNote, withSessionNoteLock } from '../core/vault.js';
 import {
   appendHookDebugLog,
   HookBasePayload,
@@ -19,7 +20,11 @@ function main(): void {
   try {
     const raw = readStdinSync().trim();
     const payload: StopPayload = raw ? (JSON.parse(raw) as StopPayload) : {};
-    if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') {
+    const reason = (payload.terminationReason || 'NO_TOOL_CALL').toUpperCase();
+    const isAbort = reason === 'USER_ABORT' || reason === 'CANCELLED';
+    const isAutoCheckpointReason =
+      reason === 'NO_TOOL_CALL' || reason === 'MAX_TURNS' || reason === 'ERROR';
+    if (!isAbort && !isAutoCheckpointReason) {
       process.stdout.write('{}');
       return;
     }
@@ -43,7 +48,7 @@ function main(): void {
     const db = openDb(dbPath);
     try {
       const pending = db
-        .prepare('SELECT id, event_type, file_path, summary, created_at FROM events WHERE session_id = ? AND flushed = 0 ORDER BY id ASC LIMIT 25')
+        .prepare('SELECT id, event_type, file_path, summary, created_at FROM events WHERE session_id = ? AND flushed = 0 ORDER BY id ASC')
         .all(sessionId) as Array<{
           id: number;
           event_type: string;
@@ -54,21 +59,45 @@ function main(): void {
 
       if (pending.length > 0) {
         const earliest = pending[0].created_at;
+        const maxId = pending[pending.length - 1].id;
         const manualCp = db
-          .prepare('SELECT 1 FROM checkpoints WHERE session_id = ? AND created_at >= ? LIMIT 1')
+          .prepare("SELECT 1 FROM checkpoints WHERE session_id = ? AND created_at >= ? AND current_state NOT LIKE '[auto]%' LIMIT 1")
           .get(sessionId, earliest);
 
-        if (manualCp) {
+        if (manualCp || isAbort) {
           const now = new Date().toISOString();
           const dateStr = now.slice(0, 10);
+          const heading = isAbort
+            ? `### Aborted Turn Activity (${now}, ${reason})`
+            : `### Auto-Captured Turn Activity (${now})`;
           const lines = [
-            `### Auto-Captured Turn Activity (${now})`,
+            heading,
             ...pending.map((ev) => `- \`${ev.event_type}\` ${ev.summary}`),
           ];
-          appendSessionNote(vaultDir, dateStr, lines.join('\n'));
-          const mark = db.prepare('UPDATE events SET flushed = 1 WHERE id = ?');
-          for (const ev of pending) mark.run(ev.id);
-          pruneOldEvents(db, 30);
+          withSessionNoteLock(vaultDir, dateStr, () => {
+            let began = false;
+            try {
+              db.exec('BEGIN IMMEDIATE');
+              began = true;
+              appendSessionNote(vaultDir, dateStr, lines.join('\n'), { alreadyLocked: true });
+              db.prepare('UPDATE events SET flushed = 1 WHERE session_id = ? AND flushed = 0 AND id <= ?').run(
+                sessionId,
+                maxId,
+              );
+              pruneOldEvents(db, 30);
+              db.exec('COMMIT');
+              began = false;
+            } catch (err) {
+              if (began) {
+                try {
+                  db.exec('ROLLBACK');
+                } catch {
+                  // ignore
+                }
+              }
+              throw err;
+            }
+          });
         } else {
           const fileEdits = pending.filter((e) => e.event_type === 'file_edit');
           const cmdErrors = pending.filter((e) => e.event_type === 'cmd_error');
@@ -80,12 +109,18 @@ function main(): void {
             ),
           ).slice(0, 10);
           const rawGoal = typeof payload.lastUserInput === 'string' ? payload.lastUserInput : '';
-          const collapsedGoal = rawGoal.replace(/\s+/g, ' ').trim().slice(0, 200);
+          const collapsedGoal = redactSecrets(rawGoal.replace(/\s+/g, ' ').trim()).text.slice(0, 200);
+          const autoPrefix =
+            reason === 'MAX_TURNS'
+              ? '[auto (max-turns)]'
+              : reason === 'ERROR'
+                ? '[auto (error)]'
+                : '[auto]';
 
           saveCheckpoint(workspace, db, vaultDir, {
             session_id: sessionId,
             goal: collapsedGoal || 'Auto-captured turn',
-            current_state: `[auto] Edited ${fileEdits.length} file(s), ${cmdErrors.length} command error(s).`,
+            current_state: `${autoPrefix} Edited ${fileEdits.length} file(s), ${cmdErrors.length} command error(s).`,
             active_files: activeFiles,
             blockers: cmdErrors.map((e) => e.summary).slice(0, 3),
           });

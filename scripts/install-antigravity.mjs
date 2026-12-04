@@ -7,7 +7,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..');
 
-const targetPluginDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-mem');
+const targetPluginDir = process.env.AGYMEM_INSTALL_DIR
+  ? path.resolve(process.env.AGYMEM_INSTALL_DIR)
+  : path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-mem');
 const nodeExe = process.execPath;
 
 function copyDirRecursive(src, dest) {
@@ -25,7 +27,7 @@ function copyDirRecursive(src, dest) {
 
 fs.mkdirSync(targetPluginDir, { recursive: true });
 
-for (const file of ['plugin.json', 'README.md']) {
+for (const file of ['plugin.json', 'package.json', 'README.md']) {
   fs.copyFileSync(path.join(repoRoot, file), path.join(targetPluginDir, file));
 }
 
@@ -61,7 +63,7 @@ const hooksConfig = {
     SessionStart: [
       {
         type: 'command',
-        command: `"${nodeExe}" --no-warnings dist/src/hooks/session-start.js`,
+        command: `"${nodeExe}" --no-warnings "${path.join(targetPluginDir, 'dist', 'src', 'hooks', 'session-start.js')}"`,
         timeout: 10,
       },
     ],
@@ -73,7 +75,7 @@ const hooksConfig = {
         hooks: [
           {
             type: 'command',
-            command: `"${nodeExe}" --no-warnings dist/src/hooks/post-tool.js`,
+            command: `"${nodeExe}" --no-warnings "${path.join(targetPluginDir, 'dist', 'src', 'hooks', 'post-tool.js')}"`,
             timeout: 10,
           },
         ],
@@ -84,7 +86,7 @@ const hooksConfig = {
     PreInvocation: [
       {
         type: 'command',
-        command: `"${nodeExe}" --no-warnings dist/src/hooks/pre-invocation.js`,
+        command: `"${nodeExe}" --no-warnings "${path.join(targetPluginDir, 'dist', 'src', 'hooks', 'pre-invocation.js')}"`,
         timeout: 10,
       },
     ],
@@ -93,7 +95,7 @@ const hooksConfig = {
     Stop: [
       {
         type: 'command',
-        command: `"${nodeExe}" --no-warnings dist/src/hooks/stop.js`,
+        command: `"${nodeExe}" --no-warnings "${path.join(targetPluginDir, 'dist', 'src', 'hooks', 'stop.js')}"`,
         timeout: 10,
       },
     ],
@@ -106,7 +108,7 @@ fs.writeFileSync(
   'utf8',
 );
 
-if (process.platform === 'win32') {
+if (process.platform === 'win32' && !process.env.AGYMEM_INSTALL_DIR) {
   try {
     const cliEntry = path.join(targetPluginDir, 'dist', 'src', 'bin', 'cli.js');
     const shimPath = path.join(path.dirname(nodeExe), 'agy-mem.cmd');

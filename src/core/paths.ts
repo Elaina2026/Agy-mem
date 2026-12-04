@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +12,7 @@ export interface StoragePaths {
 }
 
 export function normalizeRelPath(p: string): string {
-  const forward = p.replace(/\\/g, '/').replace(/^\.\//, '');
+  const forward = p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
   return forward.replace(/\/+/g, '/');
 }
 
@@ -20,10 +21,30 @@ function getLastWorkspaceFilePath(): string {
   return path.join(dataDir, 'last-workspace.json');
 }
 
-function isInsideDir(candidate: string, parentDir: string): boolean {
-  const normCand = path.resolve(candidate).toLowerCase();
-  const normParent = path.resolve(parentDir).toLowerCase();
-  return normCand === normParent || normCand.startsWith(normParent + path.sep);
+export function isInsideDir(candidate: string, parentDir: string): boolean {
+  const norm = (p: string) =>
+    process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+  const rel = path.relative(norm(parentDir), norm(candidate));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+export function isInsideWorkspace(workspace: string, targetAbs: string): boolean {
+  const norm = (p: string) =>
+    process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+  const rel = path.relative(norm(workspace), norm(targetAbs));
+  return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+export function isNeutralCwd(cwd: string): boolean {
+  const resolved = path.resolve(cwd);
+  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const normCwd = norm(resolved);
+  if (normCwd === norm(path.resolve(os.homedir()))) return true;
+  if (normCwd === norm(path.parse(resolved).root)) return true;
+  if (process.platform === 'win32' && process.env.SystemRoot) {
+    if (isInsideDir(resolved, process.env.SystemRoot)) return true;
+  }
+  return false;
 }
 
 function getDerivedPluginRoot(): string {
@@ -34,37 +55,40 @@ function getDerivedPluginRoot(): string {
 
 // cookielazy: last-writer-wins across concurrent conversations; pass workspace explicitly to be exact
 export function rememberLastWorkspace(ws: string): void {
+  let tmpPath = '';
   try {
     const filePath = getLastWorkspaceFilePath();
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    tmpPath = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
     fs.writeFileSync(
-      filePath,
+      tmpPath,
       JSON.stringify({ workspace: path.resolve(ws), updated_at: new Date().toISOString() }, null, 2),
       'utf8',
     );
+    fs.renameSync(tmpPath, filePath);
+    tmpPath = '';
   } catch {
     // Non-fatal: never break hooks or MCP if metadata write fails
+  } finally {
+    if (tmpPath) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
-export function resolveWorkspace(explicit?: string): string {
+export function resolveWorkspace(
+  explicit?: string,
+  options?: { preferCwd?: boolean },
+): string {
   if (explicit && explicit.trim()) {
     return path.resolve(explicit.trim());
   }
   if (process.env.AGYMEM_WORKSPACE && process.env.AGYMEM_WORKSPACE.trim()) {
     return path.resolve(process.env.AGYMEM_WORKSPACE.trim());
-  }
-
-  try {
-    const lastFile = getLastWorkspaceFilePath();
-    if (fs.existsSync(lastFile)) {
-      const parsed = JSON.parse(fs.readFileSync(lastFile, 'utf8')) as { workspace?: string };
-      if (parsed.workspace && parsed.workspace.trim()) {
-        return path.resolve(parsed.workspace.trim());
-      }
-    }
-  } catch {
-    // Ignore malformed last-workspace.json
   }
 
   const cwd = path.resolve(process.cwd());
@@ -74,11 +98,34 @@ export function resolveWorkspace(explicit?: string): string {
   const insidePluginRoot =
     (pluginRootEnv !== null && isInsideDir(cwd, pluginRootEnv)) || isInsideDir(cwd, derivedRoot);
 
+  if (options?.preferCwd && !insidePluginRoot && !isNeutralCwd(cwd)) {
+    return cwd;
+  }
+
+  try {
+    const lastFile = getLastWorkspaceFilePath();
+    if (fs.existsSync(lastFile)) {
+      const parsed = JSON.parse(fs.readFileSync(lastFile, 'utf8')) as { workspace?: string };
+      if (parsed.workspace && parsed.workspace.trim()) {
+        const candidate = path.resolve(parsed.workspace.trim());
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+          return candidate;
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed last-workspace.json
+  }
+
   if (!insidePluginRoot) {
     return cwd;
   }
 
   throw new Error('Agy-mem: pass `workspace` (absolute path of the project root)');
+}
+
+export function resolveCliWorkspace(explicit?: string): string {
+  return resolveWorkspace(explicit, { preferCwd: true });
 }
 
 export function resolveStoragePaths(workspace: string): StoragePaths {
@@ -115,6 +162,22 @@ export function slugify(text: string): string {
     .replace(/^-+|-+$/g, '');
   const trimmed = normalized.slice(0, 64).replace(/-+$/g, '');
   return trimmed || 'note';
+}
+
+export function codeNoteSlug(relPath: string): string {
+  const fullSlug = relPath
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'note';
+  if (fullSlug.length <= 64) {
+    return `code-${fullSlug}`;
+  }
+  const hash = crypto.createHash('sha256').update(relPath, 'utf8').digest('hex').slice(0, 8);
+  return `code-${fullSlug.slice(0, 55).replace(/-+$/g, '')}-${hash}`;
 }
 
 export function estimateTokens(text: string): number {

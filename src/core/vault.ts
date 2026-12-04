@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { normalizeRelPath, slugify } from './paths.js';
+import { foldFtsText } from './db.js';
+import { codeNoteSlug, isInsideWorkspace, normalizeRelPath, slugify } from './paths.js';
 
 export type MemoryType =
   | 'pin'
@@ -117,7 +118,7 @@ export function ensureVaultStructure(vaultDir: string): void {
       linkStrength: 1,
       linkDistance: 250,
     };
-    fs.writeFileSync(graphJsonPath, JSON.stringify(graphConfig, null, 2), 'utf8');
+    atomicWriteFileSync(graphJsonPath, JSON.stringify(graphConfig, null, 2));
   }
 }
 
@@ -144,7 +145,7 @@ export function computeMemoryRelPath(mem: Pick<MemoryRecord, 'id' | 'title' | 't
   if (mem.md_path && mem.md_path.trim()) {
     return normalizeRelPath(mem.md_path);
   }
-  const folder = TYPE_TO_FOLDER[mem.type] || '02-Decisions';
+  const folder = Object.hasOwn(TYPE_TO_FOLDER, mem.type) ? TYPE_TO_FOLDER[mem.type] : '02-Decisions';
   const slug = slugify(mem.title);
   return `${folder}/${mem.id}-${slug}.md`;
 }
@@ -179,7 +180,7 @@ export function serializeMemoryNote(mem: MemoryRecord): string {
   contextLines.push(`Tags: ${Array.from(new Set(obsidianTags)).join(' ')}`);
 
   if (files.length > 0) {
-    const codeLinks = files.map((f) => `\`${f}\` ([[code-${slugify(f)}]])`);
+    const codeLinks = files.map((f) => `\`${f}\` ([[${codeNoteSlug(f)}]])`);
     contextLines.push(`Files: ${codeLinks.join(', ')}`);
   }
   if (symbols.length > 0) {
@@ -205,20 +206,79 @@ export function serializeMemoryNote(mem: MemoryRecord): string {
   ].join('\n');
 }
 
-export function writeMemoryNote(vaultDir: string, mem: MemoryRecord): string {
+export function commitTempFile(tmpPath: string, absPath: string, maxRetryMs = 150): void {
+  const deadline = Date.now() + maxRetryMs;
+  while (true) {
+    try {
+      fs.renameSync(tmpPath, absPath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const retryable = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+      if (!retryable || Date.now() >= deadline) {
+        throw err;
+      }
+      sleepSyncMs(20);
+    }
+  }
+}
+
+export function cleanupTempFile(tmpPath: string): void {
+  if (!tmpPath) return;
+  try {
+    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+  } catch {
+    // ignore
+  }
+}
+
+export function atomicWriteFileSync(absPath: string, content: string, maxRetryMs = 150): void {
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  const tmpPath = `${absPath}.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+  let committed = false;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    commitTempFile(tmpPath, absPath, maxRetryMs);
+    committed = true;
+  } finally {
+    if (!committed) {
+      cleanupTempFile(tmpPath);
+    }
+  }
+}
+
+export interface PreparedNoteWrite {
+  relPath: string;
+  absPath: string;
+  tmpPath: string;
+  content: string;
+}
+
+export function prepareTempNote(vaultDir: string, mem: MemoryRecord): PreparedNoteWrite {
   ensureVaultStructure(vaultDir);
   const relPath = computeMemoryRelPath(mem);
   const resolvedVault = path.resolve(vaultDir);
   const absPath = path.resolve(resolvedVault, relPath);
-  if (!absPath.startsWith(resolvedVault + path.sep)) {
+  if (!isInsideWorkspace(resolvedVault, absPath)) {
     throw new Error(`Invalid memory id / path outside vault: ${mem.id}`);
   }
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
   const content = serializeMemoryNote({ ...mem, md_path: relPath });
-  const tmpPath = `${absPath}.tmp-${process.pid}`;
+  const tmpPath = `${absPath}.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
   fs.writeFileSync(tmpPath, content, 'utf8');
-  fs.renameSync(tmpPath, absPath);
-  return relPath;
+  return { relPath, absPath, tmpPath, content };
+}
+
+export function writeMemoryNote(vaultDir: string, mem: MemoryRecord): string {
+  const prep = prepareTempNote(vaultDir, mem);
+  let committed = false;
+  try {
+    commitTempFile(prep.tmpPath, prep.absPath);
+    committed = true;
+    return prep.relPath;
+  } finally {
+    if (!committed) cleanupTempFile(prep.tmpPath);
+  }
 }
 
 function parseScalar(raw: string): string {
@@ -268,32 +328,85 @@ function parseInlineArray(raw: string): string[] {
   return items;
 }
 
-function parseFrontmatter(content: string): { meta: Record<string, unknown>; body: string } {
-  const clean = content.replace(/^\uFEFF/, '');
-  const match = clean.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
-  if (!match) {
-    return { meta: {}, body: clean };
+function stripYamlInlineComment(raw: string): string {
+  let quote: string | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trim();
+    }
   }
-  const yamlText = match[1];
+  return raw.trim();
+}
+
+function parseFrontmatter(content: string): { meta: Record<string, unknown>; body: string; hasFrontmatter: boolean } {
+  const clean = content.replace(/^\uFEFF/, '');
+  const match = clean.match(/^---\r?\n(?:---(?:\r?\n|$)|([\s\S]*?)\r?\n---(?:\r?\n|$))([\s\S]*)$/);
+  if (!match) {
+    return { meta: {}, body: clean, hasFrontmatter: false };
+  }
+  const yamlText = match[1] ?? '';
   const body = match[2];
   const meta: Record<string, unknown> = {};
   const lines = yamlText.split(/\r?\n/);
   let currentListKey: string | null = null;
+  let currentBlockKey: string | null = null;
+  let blockLines: string[] = [];
+
+  const flushBlock = () => {
+    if (currentBlockKey) {
+      meta[currentBlockKey] = blockLines.join('\n').trimEnd();
+      currentBlockKey = null;
+      blockLines = [];
+    }
+  };
 
   for (const line of lines) {
+    if (currentBlockKey) {
+      if (/^\s+/.test(line) || line.trim() === '') {
+        blockLines.push(line.replace(/^\s{1,2}/, ''));
+        continue;
+      }
+      flushBlock();
+    }
+
+    const trimmedLine = line.trim();
+    if (!trimmedLine || trimmedLine.startsWith('#')) {
+      continue;
+    }
+
     const listItem = line.match(/^\s*-\s+(.*)$/);
     if (listItem && currentListKey) {
-      const arr = Array.isArray(meta[currentListKey]) ? (meta[currentListKey] as string[]) : [];
-      arr.push(parseScalar(listItem[1]));
-      meta[currentListKey] = arr;
+      const val = stripYamlInlineComment(listItem[1]);
+      if (val) {
+        const arr = Array.isArray(meta[currentListKey]) ? (meta[currentListKey] as string[]) : [];
+        arr.push(parseScalar(val));
+        meta[currentListKey] = arr;
+      }
       continue;
     }
     currentListKey = null;
     const kv = line.match(/^([A-Za-z0-9_]+)\s*:\s*(.*)$/);
     if (!kv) continue;
     const key = kv[1];
-    const rawVal = kv[2].trim();
-    if (rawVal === '' || rawVal === '|') {
+    const rawVal = stripYamlInlineComment(kv[2]);
+    if (rawVal === '|' || rawVal === '>') {
+      currentBlockKey = key;
+      blockLines = [];
+      meta[key] = '';
+    } else if (rawVal === '') {
       meta[key] = [];
       currentListKey = key;
     } else if (rawVal === 'null' || rawVal === '~') {
@@ -306,10 +419,14 @@ function parseFrontmatter(content: string): { meta: Record<string, unknown>; bod
       meta[key] = parseScalar(rawVal);
     }
   }
-  return { meta, body };
+  flushBlock();
+  return { meta, body, hasFrontmatter: true };
 }
 
-function extractBodyWithoutGeneratedSection(body: string): { titleFromHeading: string | null; cleanBody: string } {
+function extractBodyWithoutGeneratedSection(
+  body: string,
+  metaTitle: string | null,
+): { titleFromHeading: string | null; cleanBody: string; hadGeneratedSection: boolean } {
   const lines = body.split(/\r?\n/);
   let titleFromHeading: string | null = null;
   let startIdx = 0;
@@ -318,15 +435,21 @@ function extractBodyWithoutGeneratedSection(body: string): { titleFromHeading: s
     if (!trimmed) continue;
     const h1 = trimmed.match(/^#\s+(.+)$/);
     if (h1) {
-      titleFromHeading = h1[1].trim();
-      startIdx = i + 1;
+      const heading = h1[1].trim();
+      if (!metaTitle || heading === metaTitle) {
+        titleFromHeading = heading;
+        startIdx = i + 1;
+      }
     }
     break;
   }
   const rest = lines.slice(startIdx).join('\n');
-  const markerIdx = rest.search(/\r?\n##\s+Links & Context\b/);
-  const cleanBody = (markerIdx >= 0 ? rest.slice(0, markerIdx) : rest).trim();
-  return { titleFromHeading, cleanBody };
+  const markerMatch = rest.match(/(?:^|\r?\n)##\s+Links & Context\b/);
+  if (markerMatch && markerMatch.index !== undefined) {
+    const cleanBody = rest.slice(0, markerMatch.index).trim();
+    return { titleFromHeading, cleanBody, hadGeneratedSection: true };
+  }
+  return { titleFromHeading, cleanBody: rest.trim(), hadGeneratedSection: false };
 }
 
 export function extractWikilinks(text: string): string[] {
@@ -342,10 +465,9 @@ export function extractWikilinks(text: string): string[] {
 
 export function parseMemoryNote(content: string, relPath: string): MemoryRecord | null {
   const normRel = normalizeRelPath(relPath);
-  const { meta, body } = parseFrontmatter(content);
-  const { titleFromHeading, cleanBody } = extractBodyWithoutGeneratedSection(body);
+  const { meta, body, hasFrontmatter } = parseFrontmatter(content);
   const folder = normRel.split('/')[0] || '';
-  const inferredType: MemoryType = FOLDER_TO_TYPE[folder] || 'decision';
+  const inferredType: MemoryType = Object.hasOwn(FOLDER_TO_TYPE, folder) ? FOLDER_TO_TYPE[folder] : 'decision';
 
   const metaStr = (v: unknown): string => {
     if (typeof v === 'string') return v.trim();
@@ -353,15 +475,27 @@ export function parseMemoryNote(content: string, relPath: string): MemoryRecord 
     return '';
   };
 
+  let id = `note_${sha256(normRel)}`;
   const idStr = metaStr(meta.id);
-  const id = idStr ? idStr : `note_${sha256(normRel)}`;
+  if (idStr) {
+    try {
+      validateMemoryId(idStr);
+      id = idStr;
+    } catch {
+      // Invalid frontmatter id falls back safely to deterministic note hash
+    }
+  }
 
   const baseName = path.basename(normRel, '.md');
   const titleStr = metaStr(meta.title);
+  const { titleFromHeading, cleanBody, hadGeneratedSection } = extractBodyWithoutGeneratedSection(
+    body,
+    titleStr || null,
+  );
   const title = titleStr ? titleStr : titleFromHeading || baseName;
 
   const rawType = typeof meta.type === 'string' ? meta.type : inferredType;
-  const type: MemoryType = rawType in TYPE_TO_FOLDER ? (rawType as MemoryType) : inferredType;
+  const type: MemoryType = Object.hasOwn(TYPE_TO_FOLDER, rawType) ? (rawType as MemoryType) : inferredType;
   const importance =
     typeof meta.importance === 'number' && Number.isFinite(meta.importance)
       ? Math.max(1, Math.min(5, Math.round(meta.importance)))
@@ -397,7 +531,7 @@ export function parseMemoryNote(content: string, relPath: string): MemoryRecord 
     id,
     title,
     type,
-    body: cleanBody || body.trim(),
+    body: hadGeneratedSection || hasFrontmatter ? cleanBody : cleanBody || body.trim(),
     importance,
     status,
     tags,
@@ -422,42 +556,140 @@ function sleepSyncMs(ms: number): void {
   Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
 }
 
-function acquireFileLock(lockPath: string, timeoutMs = 5000): boolean {
+export function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'ESRCH';
+  }
+}
+
+function tryBreakStaleLock(lockPath: string, staleMs: number): void {
+  try {
+    const st = fs.statSync(lockPath);
+    const ageMs = Date.now() - st.mtimeMs;
+    let isStale = ageMs > staleMs;
+    if (!isStale && ageMs > 100) {
+      const raw = fs.readFileSync(lockPath, 'utf8');
+      const m = raw.match(/^(\d+):/);
+      if (m && isPidDead(Number(m[1]))) {
+        isStale = true;
+      }
+    }
+    if (isStale) {
+      const stalePath = `${lockPath}.stale-${crypto.randomBytes(3).toString('hex')}`;
+      fs.renameSync(lockPath, stalePath);
+      try {
+        fs.unlinkSync(stalePath);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // lock released or moved concurrently
+  }
+}
+
+export function acquireFileLock(lockPath: string, timeoutMs = 10_000): string | null {
+  const token = `${process.pid}:${crypto.randomBytes(4).toString('hex')}`;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
       try {
-        fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+        fs.writeFileSync(fd, `${token}\n`, 'utf8');
       } finally {
         fs.closeSync(fd);
       }
-      return true;
+      return token;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== 'EEXIST') throw err;
-      try {
-        const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 10_000) {
-          fs.unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        // lock released concurrently
-      }
+      tryBreakStaleLock(lockPath, 10_000);
       sleepSyncMs(10);
     }
   }
-  return false;
+  return null;
 }
 
-export function appendSessionNote(vaultDir: string, dateStr: string, markdownBlock: string): string {
+export function releaseFileLock(lockPath: string, token: string | null): void {
+  if (!token) return;
+  try {
+    if (!fs.existsSync(lockPath)) return;
+    const current = fs.readFileSync(lockPath, 'utf8').trim();
+    if (current === token) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getSessionNoteRelPath(dateStr: string): string {
+  const cleanDate = dateStr.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+    validateMemoryId(cleanDate);
+  }
+  return `01-Sessions/${cleanDate}-session.md`;
+}
+
+export function withSessionNoteLock<T>(
+  vaultDir: string,
+  dateStr: string,
+  fn: () => T,
+  timeoutMs = 10_000,
+): T {
   ensureVaultStructure(vaultDir);
-  const relPath = `01-Sessions/${dateStr}-session.md`;
+  const relPath = getSessionNoteRelPath(dateStr);
   const absPath = path.join(vaultDir, relPath);
   const lockPath = `${absPath}.lock`;
-  const locked = acquireFileLock(lockPath);
+  const token = acquireFileLock(lockPath, timeoutMs);
+  if (!token) {
+    throw new Error(`Timed out acquiring session note lock: ${relPath}`);
+  }
   try {
+    return fn();
+  } finally {
+    releaseFileLock(lockPath, token);
+  }
+}
+
+export function reattributeSessionLogMarkdown(
+  vaultDir: string,
+  dateStr: string,
+  cpId: string,
+  sessionId: string,
+  options?: { alreadyLocked?: boolean },
+): boolean {
+  const relPath = getSessionNoteRelPath(dateStr);
+  const absPath = path.join(vaultDir, relPath);
+  const updateFn = () => {
+    if (!fs.existsSync(absPath)) return false;
+    const raw = fs.readFileSync(absPath, 'utf8');
+    const escapedId = cpId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const blockRe = new RegExp(`(## Checkpoint \\\`${escapedId}\\\` \\([^)]+\\)\\r?\\n(?:- \\*\\*Session\\*\\*: \\\`default\\\`))`);
+    if (!blockRe.test(raw)) return false;
+    const updated = raw.replace(blockRe, (m) => m.replace('`default`', `\`${sessionId}\``));
+    atomicWriteFileSync(absPath, updated);
+    return true;
+  };
+  return options?.alreadyLocked ? updateFn() : withSessionNoteLock(vaultDir, dateStr, updateFn);
+}
+
+export function appendSessionNote(
+  vaultDir: string,
+  dateStr: string,
+  markdownBlock: string,
+  options?: { alreadyLocked?: boolean; lockTimeoutMs?: number },
+): string {
+  ensureVaultStructure(vaultDir);
+  const relPath = getSessionNoteRelPath(dateStr);
+  const absPath = path.join(vaultDir, relPath);
+
+  const writeBody = () => {
     if (!fs.existsSync(absPath)) {
       const now = new Date().toISOString();
       const header = [
@@ -484,14 +716,12 @@ export function appendSessionNote(vaultDir: string, dateStr: string, markdownBlo
     } else {
       fs.appendFileSync(absPath, '\n\n' + markdownBlock.trim() + '\n', 'utf8');
     }
-  } finally {
-    if (locked) {
-      try {
-        if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
-      } catch {
-        // ignore
-      }
-    }
+  };
+
+  if (options?.alreadyLocked) {
+    writeBody();
+  } else {
+    withSessionNoteLock(vaultDir, dateStr, writeBody, options?.lockTimeoutMs ?? 10_000);
   }
   return relPath;
 }
@@ -523,7 +753,7 @@ export function restoreCheckpointsFromMarkdown(db: DatabaseSync, content: string
     const cur = matches[i];
     const end = i + 1 < matches.length ? matches[i + 1].start : clean.length;
     let block = clean.slice(cur.bodyStart, end);
-    const subHeadingIdx = block.search(/\r?\n###\s+/);
+    const subHeadingIdx = block.search(/\r?\n###\s+(?:Auto-Captured Turn Activity|Aborted Turn Activity|Turn Activity)\b/);
     if (subHeadingIdx >= 0) block = block.slice(0, subHeadingIdx);
 
     const getField = (label: string): string | null => {
@@ -629,11 +859,11 @@ export function upsertMemoryInDb(db: DatabaseSync, mem: MemoryRecord): void {
     'INSERT INTO memories_fts (id, title, body, tags, files, symbols) VALUES (?, ?, ?, ?, ?, ?)',
   ).run(
     mem.id,
-    mem.title,
-    mem.body,
-    mem.tags.join(' '),
-    mem.files.join(' '),
-    mem.symbols.join(' '),
+    foldFtsText(mem.title),
+    foldFtsText(mem.body),
+    foldFtsText(mem.tags.join(' ')),
+    foldFtsText(mem.files.join(' ')),
+    foldFtsText(mem.symbols.join(' ')),
   );
 
   db.prepare('DELETE FROM edges WHERE source_id = ?').run(mem.id);
@@ -847,12 +1077,12 @@ export function rebuildHomeMoc(vaultDir: string, db: DatabaseSync): string {
   lines.push('', '## Top CodeGraph Hotspots');
   lines.push(
     ...(hotspots.length > 0
-      ? hotspots.map((h) => `- [[06-CodeGraph/code-${slugify(h.path)}|${h.path}]] (${h.language}, ${h.loc} LOC, ${h.incoming} callers, churn ${h.churn})`)
+      ? hotspots.map((h) => `- [[06-CodeGraph/${codeNoteSlug(h.path)}|${h.path}]] (${h.language}, ${h.loc} LOC, ${h.incoming} callers, churn ${h.churn})`)
       : ['- *(run `agymem_codegraph_index` to populate)*']),
   );
   lines.push('');
 
   const homePath = path.join(vaultDir, '_Home.md');
-  fs.writeFileSync(homePath, lines.join('\n'), 'utf8');
+  atomicWriteFileSync(homePath, lines.join('\n'));
   return '_Home.md';
 }
