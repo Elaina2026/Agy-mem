@@ -29,6 +29,7 @@ import {
   rebuildHomeMoc,
   sha256,
   upsertMemoryInDb,
+  validateMemoryId,
   writeMemoryNote,
 } from './vault.js';
 
@@ -176,6 +177,52 @@ function titleTokenJaccard(a: string, b: string): number {
   return union === 0 ? 0 : inter / union;
 }
 
+const POLARITY_TOKENS = new Set([
+  'not',
+  'no',
+  'never',
+  'dont',
+  'cannot',
+  'enable',
+  'enabled',
+  'disable',
+  'disabled',
+  'allow',
+  'deny',
+  'block',
+  'add',
+  'remove',
+  'start',
+  'stop',
+  'login',
+  'logout',
+  'read',
+  'write',
+  'khong',
+  'cam',
+]);
+
+function sameStringSet(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+function hasConflictingTokens(a: string, b: string): boolean {
+  const normA = stripAccents(a);
+  const normB = stripAccents(b);
+
+  const numsA = new Set((normA.match(/\b(?:v?\d+(?:\.\d+)*)\b/gi) ?? []).map((s) => s.toLowerCase()));
+  const numsB = new Set((normB.match(/\b(?:v?\d+(?:\.\d+)*)\b/gi) ?? []).map((s) => s.toLowerCase()));
+  if (!sameStringSet(numsA, numsB)) return true;
+
+  const polA = new Set(normA.split(/[^a-z0-9]+/).filter((t) => POLARITY_TOKENS.has(t)));
+  const polB = new Set(normB.split(/[^a-z0-9]+/).filter((t) => POLARITY_TOKENS.has(t)));
+  if (!sameStringSet(polA, polB)) return true;
+
+  return false;
+}
+
 export function remember(
   workspace: string,
   db: DatabaseSync,
@@ -191,6 +238,9 @@ export function remember(
   const cleanBody = bodyRedacted.text;
 
   let id = (input.id && input.id.trim()) || '';
+  if (id) {
+    validateMemoryId(id);
+  }
   let possibleDuplicates: DuplicateCandidate[] | undefined;
 
   if (!id && !input.supersedes) {
@@ -199,6 +249,7 @@ export function remember(
       .all(input.type) as Array<{ id: string; title: string; md_path: string }>;
     const matches: DuplicateCandidate[] = [];
     for (const c of candidates) {
+      if (hasConflictingTokens(cleanTitle, c.title)) continue;
       const sim = Math.max(
         titleTokenJaccard(cleanTitle, c.title),
         trigramSimilarity(cleanTitle, c.title),
@@ -215,7 +266,11 @@ export function remember(
     matches.sort((a, b) => b.similarity - a.similarity);
     if (matches.length > 0) {
       if (input.dedupe === 'update') {
-        id = matches[0].id;
+        if (matches[0].similarity >= 0.88) {
+          id = matches[0].id;
+        } else {
+          possibleDuplicates = matches.slice(0, 3);
+        }
       } else {
         possibleDuplicates = matches.slice(0, 3);
       }
@@ -318,7 +373,7 @@ function scoreRecallCandidates(
   if (ftsQuery) {
     try {
       const ftsRows = db
-        .prepare('SELECT id, bm25(memories_fts) AS rank FROM memories_fts WHERE memories_fts MATCH ? LIMIT 60')
+        .prepare('SELECT id, bm25(memories_fts) AS rank FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rank LIMIT 60')
         .all(ftsQuery) as Array<{ id: string; rank: number }>;
       for (const r of ftsRows) {
         ftsScores.set(r.id, Math.max(0.5, -r.rank));
@@ -583,8 +638,8 @@ export function saveCheckpoint(
   );
 
   const unflushed = db
-    .prepare('SELECT id, event_type, file_path, summary, created_at FROM events WHERE flushed = 0 ORDER BY id ASC LIMIT 30')
-    .all() as Array<{ id: number; event_type: string; file_path: string | null; summary: string; created_at: string }>;
+    .prepare('SELECT id, event_type, file_path, summary, created_at FROM events WHERE flushed = 0 AND session_id = ? ORDER BY id ASC LIMIT 30')
+    .all(sessionId) as Array<{ id: number; event_type: string; file_path: string | null; summary: string; created_at: string }>;
 
   if (unflushed.length > 0) {
     const markStmt = db.prepare('UPDATE events SET flushed = 1 WHERE id = ?');
@@ -593,6 +648,8 @@ export function saveCheckpoint(
 
   const blockLines = [
     `## Checkpoint \`${id}\` (${now})`,
+    `- **Session**: \`${sessionId}\``,
+    ...(branch ? [`- **Branch**: \`${branch}\``] : []),
     `- **Goal**: ${goal}`,
     `- **Current State**: ${currentState}`,
     ...(completed.length > 0 ? [`- **Completed**: ${completed.join('; ')}`] : []),
@@ -796,7 +853,7 @@ export function buildBootBriefing(
   }
 
   const pins = db
-    .prepare("SELECT id, title, body FROM memories WHERE type = 'pin' AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 6")
+    .prepare("SELECT id, title, body FROM memories WHERE type = 'pin' AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 50")
     .all() as Array<{ id: string; title: string; body: string }>;
 
   if (pins.length > 0) {
@@ -844,6 +901,7 @@ export function buildBootBriefing(
   const cp =
     (activeBranch ? checkpoints.find((c) => c.branch === activeBranch) : undefined) ||
     checkpoints[0];
+  let manualCpId: string | undefined;
   if (cp) {
     const nextSteps = JSON.parse(cp.next_steps_json || '[]') as string[];
     const blockers = JSON.parse(cp.blockers_json || '[]') as string[];
@@ -856,9 +914,29 @@ export function buildBootBriefing(
     if (nextSteps.length > 0) lines.push(`- Next: ${nextSteps.join(' | ')}`);
     if (blockers.length > 0) lines.push(`- Blockers: ${blockers.join(' | ')}`);
     if (activeFiles.length > 0) lines.push(`- Active Files: ${activeFiles.join(', ')}`);
+
+    if (isAuto) {
+      const nonAutos = checkpoints.filter((c) => !c.current_state.startsWith('[auto]'));
+      const manualCp =
+        (activeBranch ? nonAutos.find((c) => c.branch === activeBranch) : undefined) ||
+        nonAutos[0];
+      if (manualCp) {
+        manualCpId = manualCp.id;
+        const mNext = JSON.parse(manualCp.next_steps_json || '[]') as string[];
+        const mBlock = JSON.parse(manualCp.blockers_json || '[]') as string[];
+        const mFiles = JSON.parse(manualCp.active_files_json || '[]') as string[];
+        const mBranch = manualCp.branch ? `, branch: ${manualCp.branch}` : '';
+        lines.push('', `## Latest Manual Checkpoint (\`${manualCp.id}\`, ${manualCp.created_at}${mBranch})`);
+        lines.push(`- Goal: ${manualCp.goal}`);
+        lines.push(`- State: ${manualCp.current_state}`);
+        if (mNext.length > 0) lines.push(`- Next: ${mNext.join(' | ')}`);
+        if (mBlock.length > 0) lines.push(`- Blockers: ${mBlock.join(' | ')}`);
+        if (mFiles.length > 0) lines.push(`- Active Files: ${mFiles.join(', ')}`);
+      }
+    }
   }
 
-  const otherCps = checkpoints.filter((c) => c.id !== cp?.id);
+  const otherCps = checkpoints.filter((c) => c.id !== cp?.id && c.id !== manualCpId);
   if (otherCps.length > 0) {
     lines.push('', '## Recent Sessions');
     for (const prev of otherCps.slice(0, 2)) {
@@ -937,9 +1015,18 @@ export function consolidateMemory(
   const cutoffIso = new Date(Date.now() - days * 86_400_000).toISOString();
   const archiveCutoffIso = new Date(Date.now() - archiveDays * 86_400_000).toISOString();
 
+  const weekLabel = getIsoWeekLabel();
+  const summaryId = `weekly_${weekLabel.replace('-', '_')}`;
+
+  const oldSessions = db
+    .prepare(
+      "SELECT id FROM memories WHERE type = 'session' AND status = 'active' AND id != ? AND tags_json NOT LIKE '%\"weekly-summary\"%' AND updated_at < ?",
+    )
+    .all(summaryId, archiveCutoffIso) as Array<{ id: string }>;
+
   const cps = db
     .prepare(
-      'SELECT id, goal, current_state, active_files_json, created_at FROM checkpoints WHERE created_at >= ? ORDER BY created_at ASC LIMIT 60',
+      'SELECT id, goal, current_state, active_files_json, created_at FROM checkpoints WHERE created_at >= ? ORDER BY created_at ASC LIMIT 100',
     )
     .all(cutoffIso) as Array<{
       id: string;
@@ -949,18 +1036,54 @@ export function consolidateMemory(
       created_at: string;
     }>;
 
-  const activeFilesSet = new Set<string>();
-  const cpLines: string[] = [];
-  for (const cp of cps) {
+  const cpById = new Map<string, { line: string; files: string[] }>();
+  const addCp = (cp: { id: string; goal: string; current_state: string; active_files_json: string; created_at: string }) => {
     const files = JSON.parse(cp.active_files_json || '[]') as string[];
-    for (const f of files) activeFilesSet.add(f);
-    cpLines.push(`- **${cp.created_at.slice(0, 10)}** \`${cp.id}\`: ${cp.goal} — *${cp.current_state}*`);
+    cpById.set(cp.id, {
+      line: `- **${cp.created_at.slice(0, 10)}** \`${cp.id}\`: ${cp.goal} — *${cp.current_state}*`,
+      files,
+    });
+  };
+  for (const cp of cps) addCp(cp);
+
+  if (oldSessions.length > 0) {
+    const ancientCps = db
+      .prepare(
+        'SELECT id, goal, current_state, active_files_json, created_at FROM checkpoints WHERE created_at < ? ORDER BY created_at ASC LIMIT 100',
+      )
+      .all(archiveCutoffIso) as Array<{
+        id: string;
+        goal: string;
+        current_state: string;
+        active_files_json: string;
+        created_at: string;
+      }>;
+    for (const cp of ancientCps) addCp(cp);
   }
 
-  const weekLabel = getIsoWeekLabel();
-  const summaryId = `weekly_${weekLabel.replace('-', '_')}`;
+  const existingSummary = db
+    .prepare('SELECT body, files_json FROM memories WHERE id = ?')
+    .get(summaryId) as { body: string; files_json: string } | undefined;
+
+  const activeFilesSet = new Set<string>();
+  const mergedLines = new Map<string, string>();
+  if (existingSummary) {
+    for (const f of JSON.parse(existingSummary.files_json || '[]') as string[]) {
+      activeFilesSet.add(f);
+    }
+    for (const line of existingSummary.body.split(/\r?\n/)) {
+      const m = line.match(/`(cp_[^`]+)`/);
+      if (m) mergedLines.set(m[1], line);
+    }
+  }
+  for (const [id, entry] of cpById) {
+    mergedLines.set(id, entry.line);
+    for (const f of entry.files) activeFilesSet.add(f);
+  }
+
+  const cpLines = Array.from(mergedLines.values());
   const body = [
-    `Weekly consolidation covering the last ${days} day(s) (${cps.length} checkpoint(s)).`,
+    `Weekly consolidation covering the last ${days} day(s) (${cpLines.length} checkpoint(s)).`,
     '',
     '### Checkpoints',
     ...(cpLines.length > 0 ? cpLines : ['- *(no checkpoints in range)*']),
@@ -975,12 +1098,6 @@ export function consolidateMemory(
     tags: ['weekly-summary'],
     files: Array.from(activeFilesSet).slice(0, 20),
   });
-
-  const oldSessions = db
-    .prepare(
-      "SELECT id FROM memories WHERE type = 'session' AND status = 'active' AND id != ? AND tags_json NOT LIKE '%\"weekly-summary\"%' AND updated_at < ?",
-    )
-    .all(summaryId, archiveCutoffIso) as Array<{ id: string }>;
 
   let archivedSessions = 0;
   for (const s of oldSessions) {

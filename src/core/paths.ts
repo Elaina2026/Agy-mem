@@ -106,6 +106,8 @@ export function resolveGlobalStoragePaths(): { vaultDir: string; dbPath: string 
 
 export function slugify(text: string): string {
   const normalized = text
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()

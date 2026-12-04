@@ -55,8 +55,8 @@ function main(): void {
       if (pending.length > 0) {
         const earliest = pending[0].created_at;
         const manualCp = db
-          .prepare('SELECT 1 FROM checkpoints WHERE created_at >= ? LIMIT 1')
-          .get(earliest);
+          .prepare('SELECT 1 FROM checkpoints WHERE session_id = ? AND created_at >= ? LIMIT 1')
+          .get(sessionId, earliest);
 
         if (manualCp) {
           const now = new Date().toISOString();

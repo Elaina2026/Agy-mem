@@ -5,7 +5,7 @@ import { openDb } from '../core/db.js';
 import { forgetMemory, remember } from '../core/memory.js';
 import { normalizeRelPath, rememberLastWorkspace, resolveStoragePaths } from '../core/paths.js';
 import { redactSecrets } from '../core/redact.js';
-import { sha256 } from '../core/vault.js';
+import { appendSessionNote, sha256 } from '../core/vault.js';
 import {
   appendHookDebugLog,
   HookBasePayload,
@@ -60,6 +60,14 @@ function extractTargetPaths(args: Record<string, unknown>): string[] {
     }
   }
   return Array.from(out);
+}
+
+function extractCheckpointId(payload: PostToolPayload): string | null {
+  const rawResult = payload.toolResult ?? payload.output ?? payload.result;
+  if (!rawResult) return null;
+  const text = typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult);
+  const m = text.match(/\b(cp_\d{8}_[a-f0-9]+)\b/i);
+  return m ? m[1] : null;
 }
 
 function extractCommandSummary(toolName: string, args: Record<string, unknown>): string {
@@ -147,7 +155,33 @@ function main(): void {
 
     const db = openDb(dbPath);
     try {
-      if (toolName === 'update_steps' && Array.isArray(args.steps) && args.steps.length > 0) {
+      const isCheckpointTool =
+        toolName === 'agymem_checkpoint' ||
+        toolName.endsWith('_agymem_checkpoint') ||
+        (toolName === 'call_mcp_tool' && args.ToolName === 'agymem_checkpoint');
+
+      if (isCheckpointTool && sessionId !== 'default') {
+        const cpId = extractCheckpointId(payload);
+        if (cpId) {
+          db.prepare("UPDATE checkpoints SET session_id = ? WHERE id = ? AND session_id = 'default'").run(
+            sessionId,
+            cpId,
+          );
+        }
+        const pending = db
+          .prepare('SELECT id, event_type, summary FROM events WHERE session_id = ? AND flushed = 0 ORDER BY id ASC LIMIT 30')
+          .all(sessionId) as Array<{ id: number; event_type: string; summary: string }>;
+        if (pending.length > 0) {
+          const dateStr = now.slice(0, 10);
+          const lines = [
+            `### Turn Activity (${now})`,
+            ...pending.map((ev) => `- \`${ev.event_type}\` ${ev.summary}`),
+          ];
+          appendSessionNote(vaultDir, dateStr, lines.join('\n'));
+          const mark = db.prepare('UPDATE events SET flushed = 1 WHERE id = ?');
+          for (const ev of pending) mark.run(ev.id);
+        }
+      } else if (toolName === 'update_steps' && Array.isArray(args.steps) && args.steps.length > 0) {
         const steps = args.steps as Array<{ title?: unknown; status?: unknown }>;
         const checklistMd = steps.map(formatStepLine).join('\n');
         const cleanConv = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'default';
