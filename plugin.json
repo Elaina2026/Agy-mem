@@ -1,7 +1,7 @@
 {
   "name": "agy-mem",
   "displayName": "Agy-mem",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Zero-amnesia long-session memory engine for Antigravity with Obsidian Markdown Vault storage and CodeGraph fusion.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

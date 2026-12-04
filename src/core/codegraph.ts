@@ -53,6 +53,7 @@ export interface CodeGraphQueryResult {
     imports: string[];
     importers: string[];
     callers: Array<{ file: string; symbol: string }>;
+    transitiveImporters?: Array<{ file: string; hop: number }>;
   }>;
   matchedSymbols: CodeSymbol[];
   fusedMemories: FusedMemorySummary[];
@@ -76,6 +77,13 @@ export const IGNORE_DIRS = new Set([
   'target',
   'vendor',
   '.obsidian',
+  '.turbo',
+  '.svelte-kit',
+  'out',
+  '.cache',
+  'storybook-static',
+  '.parcel-cache',
+  '.pytest_cache',
 ]);
 
 const EXT_TO_LANG: Record<string, string> = {
@@ -114,6 +122,95 @@ export function detectLanguage(relPath: string): string | null {
   return EXT_TO_LANG[ext] ?? null;
 }
 
+const BRACE_LANGUAGES = new Set([
+  'typescript',
+  'javascript',
+  'go',
+  'rust',
+  'java',
+  'csharp',
+  'cpp',
+  'c',
+  'php',
+]);
+
+const CONTROL_KEYWORDS = new Set([
+  'if',
+  'for',
+  'while',
+  'switch',
+  'catch',
+  'else',
+  'do',
+  'try',
+  'finally',
+  'with',
+  'return',
+  'throw',
+  'new',
+  'typeof',
+  'super',
+  'function',
+]);
+
+function countBraces(line: string): number {
+  let delta = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') break;
+    if (ch === '{') delta++;
+    else if (ch === '}') delta--;
+  }
+  return delta;
+}
+
+function computeLineEnd(lines: string[], startIdx: number, language: string): number {
+  if (language === 'python') {
+    const baseIndent = lines[startIdx].search(/\S/);
+    if (baseIndent < 0) return startIdx + 1;
+    let lastBody = startIdx;
+    const maxScan = Math.min(lines.length, startIdx + 300);
+    for (let j = startIdx + 1; j < maxScan; j++) {
+      const trimmed = lines[j].trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const indent = lines[j].search(/\S/);
+      if (indent <= baseIndent) break;
+      lastBody = j;
+    }
+    return lastBody + 1;
+  }
+
+  if (!BRACE_LANGUAGES.has(language)) {
+    return startIdx + 1;
+  }
+
+  let depth = 0;
+  let opened = false;
+  const maxScan = Math.min(lines.length, startIdx + 300);
+  for (let j = startIdx; j < maxScan; j++) {
+    const delta = countBraces(lines[j]);
+    if (lines[j].includes('{')) opened = true;
+    depth += delta;
+    if (opened && depth <= 0) {
+      return j + 1;
+    }
+  }
+  return startIdx + 1;
+}
+
 export function extractCodeStructure(
   relPath: string,
   content: string,
@@ -123,6 +220,8 @@ export function extractCodeStructure(
   const symbols: CodeSymbol[] = [];
   const rawImports = new Set<string>();
   const seenSymbols = new Set<string>();
+  const classStack: Array<{ name: string; baseDepth: number }> = [];
+  let braceDepth = 0;
 
   const pushSym = (name: string, kind: string, lineIdx: number, signature: string, exported: boolean) => {
     if (!name || seenSymbols.has(`${kind}:${name}:${lineIdx}`)) return;
@@ -133,7 +232,7 @@ export function extractCodeStructure(
       name,
       kind,
       line_start: lineIdx + 1,
-      line_end: lineIdx + 1,
+      line_end: computeLineEnd(lines, lineIdx, language),
       signature: signature.trim().slice(0, 140),
       exported: exported ? 1 : 0,
     });
@@ -142,6 +241,12 @@ export function extractCodeStructure(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
+    const depthBefore = braceDepth;
+    braceDepth += countBraces(line);
+    while (classStack.length > 0 && braceDepth <= classStack[classStack.length - 1].baseDepth) {
+      classStack.pop();
+    }
+
     if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('*')) {
       if (language !== 'python') continue;
     }
@@ -155,7 +260,7 @@ export function extractCodeStructure(
       let rm: RegExpExecArray | null;
       while ((rm = reqRe.exec(trimmed)) !== null) rawImports.add(rm[1]);
 
-      const fnMatch = trimmed.match(/^(export\s+)?(default\s+)?(async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)/);
+      const fnMatch = trimmed.match(/^(export\s+)?(default\s+)?(async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]+>)?\s*\(([^)]*)\)/);
       if (fnMatch) {
         pushSym(fnMatch[4], 'function', i, trimmed.replace(/\{.*$/, ''), Boolean(fnMatch[1]));
         continue;
@@ -163,6 +268,9 @@ export function extractCodeStructure(
       const clsMatch = trimmed.match(/^(export\s+)?(default\s+)?(abstract\s+)?class\s+([A-Za-z_$][\w$]*)/);
       if (clsMatch) {
         pushSym(clsMatch[4], 'class', i, trimmed.replace(/\{.*$/, ''), Boolean(clsMatch[1]));
+        if (line.includes('{') && braceDepth > depthBefore) {
+          classStack.push({ name: clsMatch[4], baseDepth: depthBefore });
+        }
         continue;
       }
       const ifaceMatch = trimmed.match(/^(export\s+)?(interface|type|enum)\s+([A-Za-z_$][\w$]*)/);
@@ -170,10 +278,23 @@ export function extractCodeStructure(
         pushSym(ifaceMatch[3], ifaceMatch[2], i, trimmed.replace(/\{.*$/, ''), Boolean(ifaceMatch[1]));
         continue;
       }
-      const arrowMatch = trimmed.match(/^(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/);
+      const arrowMatch = trimmed.match(
+        /^(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:<[^>]+>\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>/,
+      );
       if (arrowMatch) {
         pushSym(arrowMatch[2], 'function', i, trimmed.replace(/=>.*$/, '=> ...'), Boolean(arrowMatch[1]));
         continue;
+      }
+      if (classStack.length > 0 && depthBefore === classStack[classStack.length - 1].baseDepth + 1) {
+        const methodMatch = trimmed.match(
+          /^(?:(?:public|private|protected|static|readonly|async|override|get|set)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>]+>)?\s*\([^)]*\)\s*(?::[^{;]+)?\{/,
+        );
+        if (methodMatch && !CONTROL_KEYWORDS.has(methodMatch[1])) {
+          const isPriv = /^(?:private|protected)\b/.test(trimmed);
+          const clsName = classStack[classStack.length - 1].name;
+          pushSym(`${clsName}.${methodMatch[1]}`, 'method', i, trimmed.replace(/\{.*$/, ''), !isPriv);
+          continue;
+        }
       }
     } else if (language === 'python') {
       const pyFrom = trimmed.match(/^from\s+([.\w]+)\s+import\s+/);
@@ -242,13 +363,58 @@ function stripJsonComments(raw: string): string {
     .replace(/,\s*([}\]])/g, '$1');
 }
 
+function readTsConfigMerged(
+  tscPath: string,
+  visited = new Set<string>(),
+): { baseUrl?: string; paths?: Record<string, string[]> } {
+  const abs = path.resolve(tscPath);
+  if (visited.has(abs) || !fs.existsSync(abs)) return {};
+  visited.add(abs);
+  try {
+    const parsed = JSON.parse(stripJsonComments(fs.readFileSync(abs, 'utf8'))) as {
+      extends?: string;
+      compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> };
+    };
+    let parent: { baseUrl?: string; paths?: Record<string, string[]> } = {};
+    if (typeof parsed.extends === 'string' && parsed.extends.startsWith('.')) {
+      let extPath = path.resolve(path.dirname(abs), parsed.extends);
+      if (!extPath.endsWith('.json') && fs.existsSync(`${extPath}.json`)) {
+        extPath = `${extPath}.json`;
+      }
+      parent = readTsConfigMerged(extPath, visited);
+    }
+    return {
+      baseUrl: parsed.compilerOptions?.baseUrl ?? parent.baseUrl,
+      paths: {
+        ...(parent.paths ?? {}),
+        ...(parsed.compilerOptions?.paths ?? {}),
+      },
+    };
+  } catch {
+    return {};
+  }
+}
+
 function loadTsConfigAliases(workspace: string): TsAliasRule[] {
   const rules: TsAliasRule[] = [];
   const candidates: Array<{ dir: string; scopePrefix: string }> = [{ dir: workspace, scopePrefix: '' }];
   try {
     for (const entry of fs.readdirSync(workspace, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith('.') || IGNORE_DIRS.has(entry.name)) continue;
-      candidates.push({ dir: path.join(workspace, entry.name), scopePrefix: `${entry.name}/` });
+      const lvl1Dir = path.join(workspace, entry.name);
+      const lvl1Prefix = `${entry.name}/`;
+      candidates.push({ dir: lvl1Dir, scopePrefix: lvl1Prefix });
+      try {
+        for (const sub of fs.readdirSync(lvl1Dir, { withFileTypes: true })) {
+          if (!sub.isDirectory() || sub.name.startsWith('.') || IGNORE_DIRS.has(sub.name)) continue;
+          candidates.push({
+            dir: path.join(lvl1Dir, sub.name),
+            scopePrefix: `${lvl1Prefix}${sub.name}/`,
+          });
+        }
+      } catch {
+        // ignore
+      }
     }
   } catch {
     // ignore
@@ -257,26 +423,20 @@ function loadTsConfigAliases(workspace: string): TsAliasRule[] {
   for (const { dir, scopePrefix } of candidates) {
     const tscPath = path.join(dir, 'tsconfig.json');
     if (!fs.existsSync(tscPath)) continue;
-    try {
-      const parsed = JSON.parse(stripJsonComments(fs.readFileSync(tscPath, 'utf8'))) as {
-        compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> };
-      };
-      const baseUrl = normalizeRelPath(parsed.compilerOptions?.baseUrl || '.').replace(/^\.$/, '');
-      const pathsMap = parsed.compilerOptions?.paths || {};
-      for (const [pattern, targets] of Object.entries(pathsMap)) {
-        if (!Array.isArray(targets) || targets.length === 0) continue;
-        const starIdx = pattern.indexOf('*');
-        const prefix = starIdx >= 0 ? pattern.slice(0, starIdx) : pattern;
-        const suffix = starIdx >= 0 ? pattern.slice(starIdx + 1) : '';
-        const normTargets = targets.map((t) => {
-          const clean = normalizeRelPath(t).replace(/\*.*$/, '');
-          const joined = baseUrl ? normalizeRelPath(path.posix.join(baseUrl, clean)) : clean;
-          return scopePrefix ? normalizeRelPath(path.posix.join(scopePrefix, joined)) : joined;
-        });
-        rules.push({ scopePrefix, prefix, suffix, targets: normTargets });
-      }
-    } catch {
-      // ignore malformed tsconfig.json
+    const opts = readTsConfigMerged(tscPath);
+    const baseUrl = normalizeRelPath(opts.baseUrl || '.').replace(/^\.$/, '');
+    const pathsMap = opts.paths || {};
+    for (const [pattern, targets] of Object.entries(pathsMap)) {
+      if (!Array.isArray(targets) || targets.length === 0) continue;
+      const starIdx = pattern.indexOf('*');
+      const prefix = starIdx >= 0 ? pattern.slice(0, starIdx) : pattern;
+      const suffix = starIdx >= 0 ? pattern.slice(starIdx + 1) : '';
+      const normTargets = targets.map((t) => {
+        const clean = normalizeRelPath(t).replace(/\*.*$/, '');
+        const joined = baseUrl ? normalizeRelPath(path.posix.join(baseUrl, clean)) : clean;
+        return scopePrefix ? normalizeRelPath(path.posix.join(scopePrefix, joined)) : joined;
+      });
+      rules.push({ scopePrefix, prefix, suffix, targets: normTargets });
     }
   }
   return rules;
@@ -363,7 +523,57 @@ function extractCallEdges(
   }
 }
 
-function walkWorkspaceCodeFiles(dir: string, workspaceRoot: string, out: string[] = []): string[] {
+function loadGitignoreMatcher(workspace: string): (relPath: string, isDir: boolean) => boolean {
+  const giPath = path.join(workspace, '.gitignore');
+  if (!fs.existsSync(giPath)) return () => false;
+  try {
+    const raw = fs.readFileSync(giPath, 'utf8');
+    const rules: Array<{ dirOnly: boolean; anchored: boolean; re: RegExp; baseNameOnly: boolean }> = [];
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue;
+      const dirOnly = trimmed.endsWith('/');
+      let pat = dirOnly ? trimmed.slice(0, -1) : trimmed;
+      const anchored = pat.startsWith('/');
+      if (anchored) pat = pat.slice(1);
+      if (!pat) continue;
+      const baseNameOnly = !anchored && !pat.includes('/');
+      const regexBody = pat
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*/g, '<<<GLOBSTAR>>>')
+        .replace(/\*/g, '[^/]*')
+        .replace(/\?/g, '[^/]')
+        .replace(/<<<GLOBSTAR>>>/g, '.*');
+      const re = baseNameOnly
+        ? new RegExp(`^${regexBody}$`)
+        : new RegExp(`^${regexBody}(?:/.*)?$`);
+      rules.push({ dirOnly, anchored, re, baseNameOnly });
+    }
+    if (rules.length === 0) return () => false;
+    return (relPath: string, isDir: boolean) => {
+      const norm = normalizeRelPath(relPath);
+      const base = path.posix.basename(norm);
+      for (const r of rules) {
+        if (r.dirOnly && !isDir) continue;
+        if (r.baseNameOnly) {
+          if (r.re.test(base)) return true;
+        } else if (r.re.test(norm)) {
+          return true;
+        }
+      }
+      return false;
+    };
+  } catch {
+    return () => false;
+  }
+}
+
+function walkWorkspaceCodeFiles(
+  dir: string,
+  workspaceRoot: string,
+  out: string[] = [],
+  isIgnored: (relPath: string, isDir: boolean) => boolean = () => false,
+): string[] {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -373,10 +583,12 @@ function walkWorkspaceCodeFiles(dir: string, workspaceRoot: string, out: string[
   for (const entry of entries) {
     if (IGNORE_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      walkWorkspaceCodeFiles(full, workspaceRoot, out);
+    const rel = normalizeRelPath(path.relative(workspaceRoot, full));
+    const isDir = entry.isDirectory();
+    if (isIgnored(rel, isDir)) continue;
+    if (isDir) {
+      walkWorkspaceCodeFiles(full, workspaceRoot, out, isIgnored);
     } else if (entry.isFile()) {
-      const rel = normalizeRelPath(path.relative(workspaceRoot, full));
       if (detectLanguage(rel)) {
         out.push(rel);
       }
@@ -588,7 +800,8 @@ export function indexWorkspaceCodeGraph(
   db: DatabaseSync,
   options?: { exportVaultNotes?: boolean; vaultDir?: string; maxVaultNotes?: number },
 ): CodeGraphIndexResult {
-  const relFiles = walkWorkspaceCodeFiles(workspace, workspace);
+  const isIgnored = loadGitignoreMatcher(workspace);
+  const relFiles = walkWorkspaceCodeFiles(workspace, workspace, [], isIgnored);
   const allFilesSet = new Set(relFiles);
 
   const existingRows = db
@@ -704,7 +917,9 @@ export function queryCodeGraph(
   _workspace: string,
   db: DatabaseSync,
   target: string,
+  options?: { depth?: number },
 ): CodeGraphQueryResult {
+  const depth = Math.max(1, Math.min(3, Math.round(options?.depth ?? 1)));
   const normTarget = normalizeRelPath(target.trim());
   const likePattern = `%${normTarget}%`;
 
@@ -749,6 +964,35 @@ export function queryCodeGraph(
         .all(filePath) as Array<{ file: string; symbol: string }>
     );
 
+    let transitiveImporters: Array<{ file: string; hop: number }> | undefined;
+    if (depth >= 2 && importers.length > 0) {
+      const visited = new Set<string>([filePath, ...importers]);
+      let frontier = [...importers];
+      const collected: Array<{ file: string; hop: number }> = [];
+      const impStmt = db.prepare(
+        "SELECT source_file FROM code_edges WHERE target_file = ? AND relation = 'imports'",
+      );
+      for (let hop = 2; hop <= depth && frontier.length > 0 && collected.length < 50; hop++) {
+        const nextFrontier: string[] = [];
+        for (const f of frontier) {
+          const rows = impStmt.all(f) as Array<{ source_file: string }>;
+          for (const r of rows) {
+            if (!visited.has(r.source_file)) {
+              visited.add(r.source_file);
+              nextFrontier.push(r.source_file);
+              collected.push({ file: r.source_file, hop });
+              if (collected.length >= 50) break;
+            }
+          }
+          if (collected.length >= 50) break;
+        }
+        frontier = nextFrontier;
+      }
+      if (collected.length > 0) {
+        transitiveImporters = collected;
+      }
+    }
+
     return {
       path: info.path,
       language: info.language,
@@ -758,6 +1002,7 @@ export function queryCodeGraph(
       imports,
       importers,
       callers,
+      ...(transitiveImporters ? { transitiveImporters } : {}),
     };
   });
 

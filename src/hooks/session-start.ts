@@ -12,6 +12,7 @@ import {
 } from './common.js';
 
 function main(): void {
+  let rootDir = '';
   try {
     const raw = readStdinSync().trim();
     const payload: HookBasePayload = raw ? (JSON.parse(raw) as HookBasePayload) : {};
@@ -22,7 +23,9 @@ function main(): void {
     }
 
     rememberLastWorkspace(workspace);
-    const { rootDir, vaultDir, dbPath } = resolveStoragePaths(workspace);
+    const paths = resolveStoragePaths(workspace);
+    rootDir = paths.rootDir;
+    const { vaultDir, dbPath } = paths;
     ensureVaultStructure(vaultDir);
 
     let briefing = '';
@@ -74,7 +77,14 @@ function main(): void {
         ],
       }),
     );
-  } catch {
+  } catch (err) {
+    if (rootDir) {
+      appendHookDebugLog(rootDir, {
+        ts: new Date().toISOString(),
+        event: 'SessionStartError',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     process.stdout.write('{}');
   }
 }

@@ -24,19 +24,58 @@ interface PostToolPayload extends HookBasePayload {
   };
 }
 
-const EDIT_TOOL_RE = /(write|edit|replace|create|patch|code_action)/i;
+const EDIT_TOOL_RE = /(write|edit|replace|create|patch|code_action|apply_edits)/i;
+const CMD_TOOL_RE = /(command|run_checks|check|test|exec|shell)/i;
 const READ_ONLY_RE = /^(read|view|list|search|grep)/i;
 const PATH_ARG_KEYS = ['Path', 'path', 'TargetFile', 'AbsolutePath', 'file_path', 'filePath'];
-const NON_ZERO_EXIT_RE = /exited with code [1-9]|exit status [1-9]/i;
+const NON_ZERO_EXIT_RE = /(?:exited with code [1-9]|exit status [1-9]|exit code [1-9]|\bFAILED\b|\bFAIL:)/i;
 
-function extractTargetPath(args: Record<string, unknown>): string {
+function extractTargetPaths(args: Record<string, unknown>): string[] {
+  const out = new Set<string>();
   for (const key of PATH_ARG_KEYS) {
     const val = args[key];
     if (typeof val === 'string' && val.trim()) {
-      return val.trim();
+      out.add(val.trim());
     }
   }
-  return '';
+  let editsRaw: unknown = args.edits;
+  if (typeof editsRaw === 'string') {
+    try {
+      editsRaw = JSON.parse(editsRaw);
+    } catch {
+      editsRaw = null;
+    }
+  }
+  if (Array.isArray(editsRaw)) {
+    for (const item of editsRaw) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      for (const k of ['path', 'Path', 'TargetFile', 'file_path', 'filePath']) {
+        const v = rec[k];
+        if (typeof v === 'string' && v.trim()) {
+          out.add(v.trim());
+          break;
+        }
+      }
+    }
+  }
+  return Array.from(out);
+}
+
+function extractCommandSummary(toolName: string, args: Record<string, unknown>): string {
+  if (typeof args.CommandLine === 'string' && args.CommandLine.trim()) {
+    return args.CommandLine.trim().slice(0, 100);
+  }
+  if (Array.isArray(args.commands) && args.commands.length > 0) {
+    const labels = (args.commands as Array<Record<string, unknown>>)
+      .map((c) => (typeof c?.name === 'string' && c.name.trim() ? c.name.trim() : typeof c?.command === 'string' ? c.command.trim() : ''))
+      .filter(Boolean)
+      .slice(0, 3);
+    if (labels.length > 0) {
+      return `${toolName}(${labels.join(', ')})`.slice(0, 100);
+    }
+  }
+  return toolName;
 }
 
 function extractCommandErrorText(payload: PostToolPayload): string | null {
@@ -71,6 +110,7 @@ function formatStepLine(step: { title?: unknown; status?: unknown }): string {
 }
 
 function main(): void {
+  let rootDir = '';
   try {
     const raw = readStdinSync().trim();
     const payload: PostToolPayload = raw ? (JSON.parse(raw) as PostToolPayload) : {};
@@ -81,7 +121,9 @@ function main(): void {
     }
 
     rememberLastWorkspace(workspace);
-    const { rootDir, vaultDir, dbPath } = resolveStoragePaths(workspace);
+    const paths = resolveStoragePaths(workspace);
+    rootDir = paths.rootDir;
+    const { vaultDir, dbPath } = paths;
     if (!fs.existsSync(rootDir) || !fs.existsSync(dbPath)) {
       process.stdout.write('{}');
       return;
@@ -91,7 +133,9 @@ function main(): void {
     const args = payload.toolCall.args || {};
     const sessionId = payload.conversationId || 'default';
     const now = new Date().toISOString();
-    const cmdErr = /command/i.test(toolName) ? extractCommandErrorText(payload) : null;
+    const cmdErr = CMD_TOOL_RE.test(toolName) && !READ_ONLY_RE.test(toolName)
+      ? extractCommandErrorText(payload)
+      : null;
 
     appendHookDebugLog(rootDir, {
       ts: now,
@@ -133,21 +177,22 @@ function main(): void {
           forgetMemory(workspace, db, vaultDir, { id: taskId, status: 'resolved' });
         }
       } else if (EDIT_TOOL_RE.test(toolName) && !READ_ONLY_RE.test(toolName)) {
-        const targetRaw = extractTargetPath(args);
-        if (targetRaw) {
+        const targets = extractTargetPaths(args);
+        const insEv = db.prepare(
+          'INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, ?, ?, ?, 0, ?)',
+        );
+        for (const targetRaw of targets) {
           const absTarget = path.isAbsolute(targetRaw)
             ? targetRaw
             : path.join(workspace, targetRaw);
           const relTarget = normalizeRelPath(path.relative(workspace, absTarget));
           if (!relTarget.startsWith('..') && !relTarget.startsWith('.agy-mem/')) {
             indexSingleFile(workspace, absTarget, db, true);
-            db.prepare(
-              'INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, ?, ?, ?, 0, ?)',
-            ).run(sessionId, 'file_edit', relTarget, `${toolName}: ${relTarget}`, now);
+            insEv.run(sessionId, 'file_edit', relTarget, `${toolName}: ${relTarget}`, now);
           }
         }
       } else if (cmdErr) {
-        const cmd = typeof args.CommandLine === 'string' ? args.CommandLine.slice(0, 100) : toolName;
+        const cmd = extractCommandSummary(toolName, args);
         const safeSummary = redactSecrets(`${cmd} -> ${cmdErr.slice(0, 120)}`).text;
         db.prepare(
           'INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, ?, NULL, ?, 0, ?)',
@@ -156,8 +201,14 @@ function main(): void {
     } finally {
       db.close();
     }
-  } catch {
-    // Never fail or block tool loop
+  } catch (err) {
+    if (rootDir) {
+      appendHookDebugLog(rootDir, {
+        ts: new Date().toISOString(),
+        event: 'PostToolUseError',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
   process.stdout.write('{}');
 }

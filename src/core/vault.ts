@@ -615,6 +615,7 @@ export function syncVaultToDb(vaultDir: string, db: DatabaseSync): VaultSyncResu
         db.prepare('DELETE FROM memories WHERE id = ?').run(row.id);
         db.prepare('DELETE FROM memories_fts WHERE id = ?').run(row.id);
         db.prepare('DELETE FROM edges WHERE source_id = ?').run(row.id);
+        db.prepare('DELETE FROM memory_embeddings WHERE id = ?').run(row.id);
         removed++;
       }
     }

@@ -13,7 +13,7 @@ Call `agymem_codegraph_index` to scan the workspace incrementally (unchanged fil
 
 ## Querying Before Edits
 
-Call `agymem_codegraph_query` with a `target` (file path, partial path, or symbol name) to get:
-1. **Symbol Skeleton**: Functions, classes, interfaces, types, and line numbers.
-2. **Imports (Dependencies)** & **Importers (Blast Radius)**: Who depends on this file.
+Call `agymem_codegraph_query` with a `target` (file path, partial path, or symbol name) and optional `depth` (1–3, default 1) to get:
+1. **Symbol Skeleton**: Functions, classes, class methods (`Class.method`), interfaces, types, and real `[line_start, line_end]` ranges.
+2. **Imports (Dependencies)**, **Importers (Blast Radius)**, & **Transitive Importers** (`depth >= 2`): Who directly and transitively depends on this file.
 3. **Fused Memories**: Every active decision, bug fix, or pinned invariant linked to that file or symbol.

@@ -6,8 +6,8 @@ export function openDb(dbPath: string): DatabaseSync {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec(`
+    PRAGMA busy_timeout = 5000;
     PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 3000;
     PRAGMA foreign_keys = ON;
   `);
   initSchema(db);

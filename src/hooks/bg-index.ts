@@ -4,8 +4,36 @@ import { indexWorkspaceCodeGraph } from '../core/codegraph.js';
 import { openDb } from '../core/db.js';
 import { resolveStoragePaths, resolveWorkspace } from '../core/paths.js';
 import { ensureVaultStructure, rebuildHomeMoc, syncVaultToDb } from '../core/vault.js';
+import { appendHookDebugLog } from './common.js';
 
 const LOCK_TTL_MS = 10 * 60 * 1000;
+
+function acquireAtomicLock(lockPath: string): boolean {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, `${process.pid}\n${new Date().toISOString()}\n`, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs < LOCK_TTL_MS) {
+          return false;
+        }
+        fs.unlinkSync(lockPath);
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
 
 function main(): void {
   const rawWs = process.argv[2];
@@ -13,21 +41,17 @@ function main(): void {
 
   let lockPath = '';
   let lockOwned = false;
+  let rootDir = '';
   try {
     const workspace = resolveWorkspace(rawWs);
-    const { rootDir, vaultDir, dbPath } = resolveStoragePaths(workspace);
+    const paths = resolveStoragePaths(workspace);
+    rootDir = paths.rootDir;
+    const { vaultDir, dbPath } = paths;
     fs.mkdirSync(rootDir, { recursive: true });
     lockPath = path.join(rootDir, 'index.lock');
 
-    if (fs.existsSync(lockPath)) {
-      const stat = fs.statSync(lockPath);
-      if (Date.now() - stat.mtimeMs < LOCK_TTL_MS) {
-        return;
-      }
-    }
-
-    fs.writeFileSync(lockPath, `${process.pid}\n${new Date().toISOString()}\n`, 'utf8');
-    lockOwned = true;
+    lockOwned = acquireAtomicLock(lockPath);
+    if (!lockOwned) return;
 
     ensureVaultStructure(vaultDir);
     const db = openDb(dbPath);
@@ -38,8 +62,14 @@ function main(): void {
     } finally {
       db.close();
     }
-  } catch {
-    // Background worker must never throw unhandled errors
+  } catch (err) {
+    if (rootDir) {
+      appendHookDebugLog(rootDir, {
+        ts: new Date().toISOString(),
+        event: 'BgIndexError',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   } finally {
     if (lockOwned && lockPath) {
       try {

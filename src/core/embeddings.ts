@@ -143,3 +143,64 @@ export function getEmbeddingsByIds(
   }
   return out;
 }
+
+export async function reindexEmbeddings(
+  db: DatabaseSync,
+  options?: { force?: boolean },
+): Promise<{
+  total: number;
+  embedded: number;
+  skipped: number;
+  pruned: number;
+  configured: boolean;
+}> {
+  const pruneRes = db
+    .prepare('DELETE FROM memory_embeddings WHERE id NOT IN (SELECT id FROM memories)')
+    .run();
+  const pruned = Number(pruneRes.changes);
+
+  const rows = db
+    .prepare("SELECT id, title, body, content_hash FROM memories WHERE status = 'active'")
+    .all() as Array<{ id: string; title: string; body: string; content_hash: string }>;
+
+  if (!isExternalEmbedConfigured()) {
+    return {
+      total: rows.length,
+      embedded: 0,
+      skipped: rows.length,
+      pruned,
+      configured: false,
+    };
+  }
+
+  const existingRows = db
+    .prepare('SELECT id, content_hash FROM memory_embeddings')
+    .all() as Array<{ id: string; content_hash: string }>;
+  const existingMap = new Map(existingRows.map((r) => [r.id, r.content_hash]));
+
+  let embedded = 0;
+  let skipped = 0;
+  const force = Boolean(options?.force);
+
+  for (const row of rows) {
+    if (!force && existingMap.get(row.id) === row.content_hash) {
+      skipped++;
+      continue;
+    }
+    const emb = await embedText(`${row.title}\n${row.body}`);
+    if (emb) {
+      upsertEmbedding(db, row.id, emb.model, emb.vector, row.content_hash);
+      embedded++;
+    } else {
+      skipped++;
+    }
+  }
+
+  return {
+    total: rows.length,
+    embedded,
+    skipped,
+    pruned,
+    configured: true,
+  };
+}

@@ -15,6 +15,7 @@ interface StopPayload extends HookBasePayload {
 }
 
 function main(): void {
+  let rootDir = '';
   try {
     const raw = readStdinSync().trim();
     const payload: StopPayload = raw ? (JSON.parse(raw) as StopPayload) : {};
@@ -29,7 +30,9 @@ function main(): void {
       return;
     }
 
-    const { rootDir, vaultDir, dbPath } = resolveStoragePaths(workspace);
+    const paths = resolveStoragePaths(workspace);
+    rootDir = paths.rootDir;
+    const { vaultDir, dbPath } = paths;
     if (!fs.existsSync(dbPath)) {
       process.stdout.write('{}');
       return;
@@ -98,8 +101,14 @@ function main(): void {
     } finally {
       db.close();
     }
-  } catch {
-    // Never block agent stop
+  } catch (err) {
+    if (rootDir) {
+      appendHookDebugLog(rootDir, {
+        ts: new Date().toISOString(),
+        event: 'StopError',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
   process.stdout.write('{}');
 }

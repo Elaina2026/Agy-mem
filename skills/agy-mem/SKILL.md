@@ -11,11 +11,12 @@ Agy-mem stores human-readable Markdown notes in `<workspace>/.agy-mem/vault/` (c
 
 - `agymem_boot`: Load Project Overview, Project Map, pinned & global invariants, latest checkpoint, open tasks, and relevant context within a strict token budget.
 - `agymem_remember`: Save a `pin`, `decision`, `bug`, `architecture`, `task`, `lesson`, or `session` note (`scope: "workspace"` or `"global"`, `dedupe: "warn"` or `"update"`).
-- `agymem_recall`: Hybrid search (FTS5 BM25 + accent-stripped trigram/embedding similarity + CodeGraph 1-hop proximity + importance + recency/reinforcement).
+- `agymem_recall`: Hybrid search (FTS5 BM25 + accent-stripped trigram/embedding similarity + CodeGraph 1-hop proximity + importance + recency/reinforcement). Supports `scope: "workspace" | "global" | "all"` and `mode: "compact" | "full"`.
+- `agymem_get`: Progressive Recall step 2 — fetch full memory bodies only for selected IDs from `agymem_recall` (`scope: "workspace"` or `"global"`).
 - `agymem_consolidate`: Summarize recent checkpoints into a weekly note and archive old session logs.
-- `agymem_forget`: Archive, resolve, or supersede outdated notes without losing history.
-- `agymem_vault_sync`: Sync manual edits made inside Obsidian back into SQLite and rebuild `_Home.md`.
-- `agymem_status`: Check vault, memory, CodeGraph, checkpoint, and pending event counts.
+- `agymem_forget`: Archive, resolve, or supersede outdated notes without losing history (`scope: "workspace"` or `"global"`).
+- `agymem_vault_sync`: Sync manual edits made inside Obsidian back into SQLite and rebuild `_Home.md` (`scope: "workspace"` or `"global"`).
+- `agymem_status`: Check vault, memory, CodeGraph, checkpoint, and pending event counts (`scope: "workspace"` or `"global"`).
 
 ## Best Practices
 

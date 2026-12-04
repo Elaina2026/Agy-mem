@@ -369,6 +369,18 @@ function scoreRecallCandidates(
   const fallbackRows = db.prepare(fallbackSql).all(...fallbackParams) as Array<{ id: string }>;
   for (const r of fallbackRows) candidateIds.add(r.id);
 
+  if (queryEmbedding && queryEmbedding.length > 0) {
+    let embSql = 'SELECT e.id FROM memory_embeddings e JOIN memories m ON m.id = e.id WHERE m.status = ?';
+    const embParams: Array<string | number> = [status];
+    if (input.type) {
+      embSql += ' AND m.type = ?';
+      embParams.push(input.type);
+    }
+    embSql += ' LIMIT 500';
+    const embRows = db.prepare(embSql).all(...embParams) as Array<{ id: string }>;
+    for (const r of embRows) candidateIds.add(r.id);
+  }
+
   if (candidateIds.size === 0) {
     return { items: [], totalTokens: 0 };
   }
@@ -581,8 +593,8 @@ export function saveCheckpoint(
 
   const blockLines = [
     `## Checkpoint \`${id}\` (${now})`,
-    `- **Goal**: ${input.goal.trim()}`,
-    `- **Current State**: ${input.current_state.trim()}`,
+    `- **Goal**: ${goal}`,
+    `- **Current State**: ${currentState}`,
     ...(completed.length > 0 ? [`- **Completed**: ${completed.join('; ')}`] : []),
     ...(nextSteps.length > 0 ? [`- **Next Steps**: ${nextSteps.join('; ')}`] : []),
     ...(blockers.length > 0 ? [`- **Blockers**: ${blockers.join('; ')}`] : []),
@@ -626,6 +638,7 @@ export function forgetMemory(
     db.prepare('DELETE FROM memories WHERE id = ?').run(rec.id);
     db.prepare('DELETE FROM memories_fts WHERE id = ?').run(rec.id);
     db.prepare('DELETE FROM edges WHERE source_id = ?').run(rec.id);
+    db.prepare('DELETE FROM memory_embeddings WHERE id = ?').run(rec.id);
   } else {
     rec.status = newStatus;
     rec.updated_at = new Date().toISOString();

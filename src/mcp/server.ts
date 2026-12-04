@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import readline from 'node:readline';
 import { indexWorkspaceCodeGraph, queryCodeGraph } from '../core/codegraph.js';
 import { openDb } from '../core/db.js';
@@ -9,10 +10,12 @@ import {
   forgetMemory,
   getMemoriesByIds,
   recallHybrid,
+  RecallResultItem,
   remember,
   saveCheckpoint,
 } from '../core/memory.js';
 import {
+  estimateTokens,
   resolveGlobalStoragePaths,
   resolveStoragePaths,
   resolveWorkspace,
@@ -96,6 +99,11 @@ const TOOLS = [
       type: 'object',
       properties: {
         workspace: { type: 'string' },
+        scope: {
+          type: 'string',
+          enum: ['workspace', 'global', 'all'],
+          description: 'Search workspace vault (default), global vault, or both merged',
+        },
         query: { type: 'string', description: 'Search query (optional)' },
         type: {
           type: 'string',
@@ -162,6 +170,11 @@ const TOOLS = [
       required: ['id'],
       properties: {
         workspace: { type: 'string' },
+        scope: {
+          type: 'string',
+          enum: ['workspace', 'global'],
+          description: 'Target workspace vault (default) or global vault',
+        },
         id: { type: 'string' },
         status: { type: 'string', enum: ['archived', 'resolved', 'superseded'] },
         deleteFile: { type: 'boolean', description: 'Delete the .md file completely (default false)' },
@@ -204,6 +217,7 @@ const TOOLS = [
       properties: {
         workspace: { type: 'string' },
         target: { type: 'string', description: 'File path (full or partial) or symbol name' },
+        depth: { type: 'number', description: 'Blast radius hop depth 1-3 (default 1)' },
       },
     },
   },
@@ -215,6 +229,11 @@ const TOOLS = [
       type: 'object',
       properties: {
         workspace: { type: 'string' },
+        scope: {
+          type: 'string',
+          enum: ['workspace', 'global'],
+          description: 'Sync workspace vault (default) or global vault',
+        },
       },
     },
   },
@@ -226,6 +245,11 @@ const TOOLS = [
       type: 'object',
       properties: {
         workspace: { type: 'string' },
+        scope: {
+          type: 'string',
+          enum: ['workspace', 'global'],
+          description: 'Inspect workspace vault (default) or global vault',
+        },
       },
     },
   },
@@ -251,46 +275,134 @@ function sendError(
   process.stdout.write(payload + '\n');
 }
 
+async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>): Promise<string | null> {
+  const scope = typeof args.scope === 'string' ? args.scope : 'workspace';
+  if (scope !== 'global') return null;
+  if (
+    name !== 'agymem_remember' &&
+    name !== 'agymem_recall' &&
+    name !== 'agymem_get' &&
+    name !== 'agymem_forget' &&
+    name !== 'agymem_vault_sync' &&
+    name !== 'agymem_status'
+  ) {
+    return null;
+  }
+
+  const globalPaths = resolveGlobalStoragePaths();
+  if (!globalPaths) {
+    throw new Error('Global memory is disabled via AGYMEM_DISABLE_GLOBAL=1');
+  }
+  ensureVaultStructure(globalPaths.vaultDir);
+  const gDb = openDb(globalPaths.dbPath);
+
+  try {
+    switch (name) {
+      case 'agymem_remember': {
+        const rec = remember(globalPaths.vaultDir, gDb, globalPaths.vaultDir, {
+          id: typeof args.id === 'string' ? args.id : undefined,
+          title: String(args.title || ''),
+          type: String(args.type || 'pin') as MemoryType,
+          body: String(args.body || ''),
+          importance: typeof args.importance === 'number' ? args.importance : undefined,
+          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          files: Array.isArray(args.files) ? (args.files as string[]) : undefined,
+          symbols: Array.isArray(args.symbols) ? (args.symbols as string[]) : undefined,
+          links: Array.isArray(args.links) ? (args.links as string[]) : undefined,
+          supersedes: typeof args.supersedes === 'string' ? args.supersedes : undefined,
+          session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
+          dedupe: args.dedupe === 'update' ? 'update' : 'warn',
+        });
+        if (isExternalEmbedConfigured()) {
+          const emb = await embedText(`${rec.title}\n${rec.body}`);
+          if (emb) {
+            upsertEmbedding(gDb, rec.id, emb.model, emb.vector, rec.content_hash);
+          }
+        }
+        return JSON.stringify(
+          {
+            saved: true,
+            scope: 'global',
+            id: rec.id,
+            type: rec.type,
+            importance: rec.importance,
+            md_path: rec.md_path,
+            vault_dir: globalPaths.vaultDir,
+            ...(rec.possibleDuplicates ? { possibleDuplicates: rec.possibleDuplicates } : {}),
+          },
+          null,
+          2,
+        );
+      }
+      case 'agymem_recall': {
+        const result = await recallHybrid(globalPaths.vaultDir, gDb, {
+          query: typeof args.query === 'string' ? args.query : undefined,
+          type: typeof args.type === 'string' ? (args.type as MemoryType) : undefined,
+          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          file: typeof args.file === 'string' ? args.file : undefined,
+          symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
+          status: typeof args.status === 'string' ? (args.status as MemoryStatus) : undefined,
+          mode: args.mode === 'full' ? 'full' : 'compact',
+          branch: typeof args.branch === 'string' ? args.branch : undefined,
+          limit: typeof args.limit === 'number' ? args.limit : undefined,
+          maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
+        });
+        return JSON.stringify(
+          {
+            scope: 'global',
+            items: result.items.map((item) => ({ ...item, scope: 'global' })),
+            totalTokens: result.totalTokens,
+          },
+          null,
+          2,
+        );
+      }
+      case 'agymem_get': {
+        const ids = Array.isArray(args.ids) ? (args.ids as string[]) : [];
+        return JSON.stringify({ scope: 'global', items: getMemoriesByIds(gDb, ids) }, null, 2);
+      }
+      case 'agymem_forget': {
+        const res = forgetMemory(globalPaths.vaultDir, gDb, globalPaths.vaultDir, {
+          id: String(args.id || ''),
+          status:
+            args.status === 'archived' || args.status === 'resolved' || args.status === 'superseded'
+              ? args.status
+              : undefined,
+          deleteFile: Boolean(args.deleteFile),
+        });
+        return JSON.stringify({ scope: 'global', ...res }, null, 2);
+      }
+      case 'agymem_vault_sync': {
+        const res = syncVaultToDb(globalPaths.vaultDir, gDb);
+        rebuildHomeMoc(globalPaths.vaultDir, gDb);
+        return JSON.stringify({ scope: 'global', ...res, vaultDir: globalPaths.vaultDir }, null, 2);
+      }
+      case 'agymem_status': {
+        const memActive = (gDb.prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'active'").get() as { c: number }).c;
+        const memTotal = (gDb.prepare('SELECT COUNT(*) AS c FROM memories').get() as { c: number }).c;
+        return JSON.stringify(
+          {
+            scope: 'global',
+            vaultDir: globalPaths.vaultDir,
+            dbPath: globalPaths.dbPath,
+            memories: { active: memActive, total: memTotal },
+          },
+          null,
+          2,
+        );
+      }
+      default:
+        return null;
+    }
+  } finally {
+    gDb.close();
+  }
+}
+
 async function handleToolCall(name: string, args: Record<string, unknown>): Promise<string> {
-  if (name === 'agymem_remember' && args.scope === 'global') {
-    const globalPaths = resolveGlobalStoragePaths();
-    if (!globalPaths) {
-      throw new Error('Global memory is disabled via AGYMEM_DISABLE_GLOBAL=1');
-    }
-    ensureVaultStructure(globalPaths.vaultDir);
-    const gDb = openDb(globalPaths.dbPath);
-    try {
-      const rec = remember(globalPaths.vaultDir, gDb, globalPaths.vaultDir, {
-        id: typeof args.id === 'string' ? args.id : undefined,
-        title: String(args.title || ''),
-        type: String(args.type || 'pin') as MemoryType,
-        body: String(args.body || ''),
-        importance: typeof args.importance === 'number' ? args.importance : undefined,
-        tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
-        files: Array.isArray(args.files) ? (args.files as string[]) : undefined,
-        symbols: Array.isArray(args.symbols) ? (args.symbols as string[]) : undefined,
-        links: Array.isArray(args.links) ? (args.links as string[]) : undefined,
-        supersedes: typeof args.supersedes === 'string' ? args.supersedes : undefined,
-        session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
-        dedupe: args.dedupe === 'update' ? 'update' : 'warn',
-      });
-      return JSON.stringify(
-        {
-          saved: true,
-          scope: 'global',
-          id: rec.id,
-          type: rec.type,
-          importance: rec.importance,
-          md_path: rec.md_path,
-          vault_dir: globalPaths.vaultDir,
-          ...(rec.possibleDuplicates ? { possibleDuplicates: rec.possibleDuplicates } : {}),
-        },
-        null,
-        2,
-      );
-    } finally {
-      gDb.close();
-    }
+  const globalResult = await handleGlobalOnlyCall(name, args);
+  if (globalResult !== null) {
+    return globalResult;
   }
 
   const workspace = resolveWorkspace(typeof args.workspace === 'string' ? args.workspace : undefined);
@@ -345,19 +457,51 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
         );
       }
       case 'agymem_recall': {
-        const result = await recallHybrid(workspace, db, {
+        const recallOpts = {
           query: typeof args.query === 'string' ? args.query : undefined,
           type: typeof args.type === 'string' ? (args.type as MemoryType) : undefined,
           tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
           file: typeof args.file === 'string' ? args.file : undefined,
           symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
           status: typeof args.status === 'string' ? (args.status as MemoryStatus) : undefined,
-          mode: args.mode === 'full' ? 'full' : 'compact',
+          mode: (args.mode === 'full' ? 'full' : 'compact') as 'compact' | 'full',
           branch: typeof args.branch === 'string' ? args.branch : undefined,
           limit: typeof args.limit === 'number' ? args.limit : undefined,
           maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
-        });
-        return JSON.stringify(result, null, 2);
+        };
+        const wsResult = await recallHybrid(workspace, db, recallOpts);
+        if (args.scope === 'all') {
+          const gp = resolveGlobalStoragePaths();
+          const merged: Array<RecallResultItem & { scope: 'workspace' | 'global' }> = wsResult.items.map((i) => ({
+            ...i,
+            scope: 'workspace',
+          }));
+          if (gp && fs.existsSync(gp.dbPath)) {
+            const gDb = openDb(gp.dbPath);
+            try {
+              const gResult = await recallHybrid(gp.vaultDir, gDb, recallOpts);
+              for (const gi of gResult.items) {
+                merged.push({ ...gi, scope: 'global' });
+              }
+            } finally {
+              gDb.close();
+            }
+          }
+          merged.sort((a, b) => b.score - a.score);
+          const limit = Math.max(1, Math.min(50, recallOpts.limit ?? 10));
+          const maxTokens = Math.max(100, recallOpts.maxTokens ?? 800);
+          const finalItems: Array<RecallResultItem & { scope: 'workspace' | 'global' }> = [];
+          let totalTokens = 0;
+          for (const item of merged) {
+            if (finalItems.length >= limit) break;
+            const approx = estimateTokens(`${item.title}\n${item.body}\n${item.files.join(' ')}`);
+            if (finalItems.length > 0 && totalTokens + approx > maxTokens) continue;
+            totalTokens += approx;
+            finalItems.push(item);
+          }
+          return JSON.stringify({ scope: 'all', items: finalItems, totalTokens }, null, 2);
+        }
+        return JSON.stringify(wsResult, null, 2);
       }
       case 'agymem_get': {
         const ids = Array.isArray(args.ids) ? (args.ids as string[]) : [];
@@ -414,7 +558,8 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
         return JSON.stringify(res, null, 2);
       }
       case 'agymem_codegraph_query': {
-        const res = queryCodeGraph(workspace, db, String(args.target || ''));
+        const depth = typeof args.depth === 'number' ? args.depth : 1;
+        const res = queryCodeGraph(workspace, db, String(args.target || ''), { depth });
         return JSON.stringify(res, null, 2);
       }
       case 'agymem_vault_sync': {
@@ -485,7 +630,7 @@ rl.on('line', async (line) => {
       },
       serverInfo: {
         name: 'agy-mem',
-        version: '2.2.0',
+        version: '2.4.0',
       },
     });
     return;

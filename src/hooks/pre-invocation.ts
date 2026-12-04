@@ -12,6 +12,7 @@ import {
 const FILE_HINT_RE = /[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cs|cpp|c|md)\b/gi;
 
 function main(): void {
+  let rootDir = '';
   try {
     const raw = readStdinSync().trim();
     const payload: HookBasePayload = raw ? (JSON.parse(raw) as HookBasePayload) : {};
@@ -21,7 +22,9 @@ function main(): void {
       return;
     }
 
-    const { rootDir, dbPath } = resolveStoragePaths(workspace);
+    const paths = resolveStoragePaths(workspace);
+    rootDir = paths.rootDir;
+    const { dbPath } = paths;
     if (!fs.existsSync(dbPath)) {
       process.stdout.write('{}');
       return;
@@ -129,7 +132,14 @@ function main(): void {
     } finally {
       db.close();
     }
-  } catch {
+  } catch (err) {
+    if (rootDir) {
+      appendHookDebugLog(rootDir, {
+        ts: new Date().toISOString(),
+        event: 'PreInvocationError',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     process.stdout.write('{}');
   }
 }
