@@ -665,8 +665,32 @@ export function getMemoriesByIds(db: DatabaseSync, ids: string[]): MemoryRecord[
   );
   const byId = new Map<string, MemoryRecord>();
   for (const r of rows) {
-    touchStmt.run(nowIso, r.id);
     byId.set(r.id, rowToRecord(r));
+  }
+  if (rows.length > 0) {
+    try {
+      let began = false;
+      db.exec('BEGIN IMMEDIATE');
+      began = true;
+      try {
+        for (const r of rows) {
+          touchStmt.run(nowIso, r.id);
+        }
+        db.exec('COMMIT');
+        began = false;
+      } catch (err) {
+        if (began) {
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // ignore
+          }
+        }
+        throw err;
+      }
+    } catch {
+      // Never fail read getMemoriesByIds on SQLITE_BUSY
+    }
   }
   return cleanIds.map((id) => byId.get(id)).filter((r): r is MemoryRecord => Boolean(r));
 }
@@ -1034,7 +1058,10 @@ export function buildBootBriefing(
   }
 
   const globalPaths = resolveGlobalStoragePaths();
-  if (globalPaths && fs.existsSync(globalPaths.dbPath)) {
+  const hasGlobalStore =
+    globalPaths !== null &&
+    (fs.existsSync(globalPaths.dbPath) || fs.existsSync(path.join(globalPaths.vaultDir, '00-Pinned')));
+  if (globalPaths && hasGlobalStore) {
     try {
       const gDb = openDb(globalPaths.dbPath);
       try {
@@ -1089,7 +1116,7 @@ export function buildBootBriefing(
     const nextSteps = JSON.parse(cp.next_steps_json || '[]') as string[];
     const blockers = JSON.parse(cp.blockers_json || '[]') as string[];
     const activeFiles = JSON.parse(cp.active_files_json || '[]') as string[];
-    const isAuto = cp.current_state.startsWith('[auto]');
+    const isAuto = cp.current_state.startsWith('[auto');
     const branchLabel = cp.branch ? `, branch: ${cp.branch}` : '';
     lines.push('', `## Latest Checkpoint${isAuto ? ' (auto)' : ''} (\`${cp.id}\`, ${cp.created_at}${branchLabel})`);
     lines.push(`- Goal: ${sanitizePromptData(cp.goal)}`);
@@ -1103,12 +1130,12 @@ export function buildBootBriefing(
         activeBranch
           ? db
               .prepare(
-                "SELECT id, branch, goal, current_state, next_steps_json, blockers_json, active_files_json, created_at FROM checkpoints WHERE current_state NOT LIKE '[auto]%' ORDER BY CASE WHEN branch = ? THEN 0 ELSE 1 END, created_at DESC LIMIT 1",
+                "SELECT id, branch, goal, current_state, next_steps_json, blockers_json, active_files_json, created_at FROM checkpoints WHERE current_state NOT LIKE '[auto%' ORDER BY CASE WHEN branch = ? THEN 0 ELSE 1 END, created_at DESC LIMIT 1",
               )
               .get(activeBranch)
           : db
               .prepare(
-                "SELECT id, branch, goal, current_state, next_steps_json, blockers_json, active_files_json, created_at FROM checkpoints WHERE current_state NOT LIKE '[auto]%' ORDER BY created_at DESC LIMIT 1",
+                "SELECT id, branch, goal, current_state, next_steps_json, blockers_json, active_files_json, created_at FROM checkpoints WHERE current_state NOT LIKE '[auto%' ORDER BY created_at DESC LIMIT 1",
               )
               .get()
       ) as CpRow | undefined;

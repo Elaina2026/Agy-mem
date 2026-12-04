@@ -86,12 +86,18 @@ function main(): void {
       for (const c of candidates) {
         const files = JSON.parse(c.files_json || '[]') as string[];
         if (files.length === 0) continue;
+        const cmp = (s: string) => (process.platform === 'win32' ? s.toLowerCase() : s);
         const hits = files.some((f) => {
           const nf = normalizeRelPath(f);
           const bf = path.posix.basename(nf);
-          return hintsArr.some((h) =>
-            h.includes('/') ? nf === h || nf.endsWith('/' + h) : bf === h,
-          );
+          const cNf = cmp(nf);
+          const cBf = cmp(bf);
+          return hintsArr.some((h) => {
+            const cH = cmp(h);
+            return cH.includes('/')
+              ? cNf === cH || cNf.endsWith('/' + cH) || cH.endsWith('/' + cNf)
+              : cBf === cH;
+          });
         });
         if (hits) {
           matched.push(c);

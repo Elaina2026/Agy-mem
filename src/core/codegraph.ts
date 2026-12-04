@@ -357,11 +357,45 @@ interface TsAliasRule {
 }
 
 function stripJsonComments(raw: string): string {
-  let out = '';
+  let noComments = '';
   let inString = false;
   let escaped = false;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
+    if (inString) {
+      noComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      while (i + 1 < raw.length && raw[i + 1] !== '\n' && raw[i + 1] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      if (i < raw.length) i++;
+      continue;
+    }
+    noComments += ch;
+  }
+
+  let out = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i];
     if (inString) {
       out += ch;
       if (escaped) {
@@ -378,20 +412,10 @@ function stripJsonComments(raw: string): string {
       out += ch;
       continue;
     }
-    if (ch === '/' && raw[i + 1] === '/') {
-      while (i + 1 < raw.length && raw[i + 1] !== '\n' && raw[i + 1] !== '\r') i++;
-      continue;
-    }
-    if (ch === '/' && raw[i + 1] === '*') {
-      i += 2;
-      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
-      i++;
-      continue;
-    }
     if (ch === ',') {
       let j = i + 1;
-      while (j < raw.length && /\s/.test(raw[j])) j++;
-      if (raw[j] === '}' || raw[j] === ']') {
+      while (j < noComments.length && /\s/.test(noComments[j])) j++;
+      if (noComments[j] === '}' || noComments[j] === ']') {
         continue;
       }
     }
@@ -695,13 +719,30 @@ export function indexSingleFile(
     ? absOrRelPath
     : path.join(workspace, absOrRelPath);
   if (!isInsideWorkspace(workspace, absPath)) return false;
-  const relPath = normalizeRelPath(path.relative(workspace, absPath));
+  let canonWs = path.resolve(workspace);
+  try {
+    canonWs = fs.realpathSync.native(canonWs);
+  } catch {
+    // keep resolved workspace
+  }
   if (!fs.existsSync(absPath)) {
+    const relPath = normalizeRelPath(path.relative(workspace, absPath));
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare('DELETE FROM code_files WHERE path = ?').run(relPath);
-      db.prepare('DELETE FROM code_symbols WHERE file_path = ?').run(relPath);
-      db.prepare('DELETE FROM code_edges WHERE source_file = ? OR target_file = ?').run(relPath, relPath);
+      let targetsToDelete = [relPath];
+      if (process.platform === 'win32') {
+        const matched = db
+          .prepare('SELECT path FROM code_files WHERE LOWER(path) = LOWER(?)')
+          .all(relPath) as Array<{ path: string }>;
+        if (matched.length > 0) {
+          targetsToDelete = Array.from(new Set([relPath, ...matched.map((r) => r.path)]));
+        }
+      }
+      for (const delPath of targetsToDelete) {
+        db.prepare('DELETE FROM code_files WHERE path = ?').run(delPath);
+        db.prepare('DELETE FROM code_symbols WHERE file_path = ?').run(delPath);
+        db.prepare('DELETE FROM code_edges WHERE source_file = ? OR target_file = ?').run(delPath, delPath);
+      }
       db.exec('COMMIT');
     } catch (err) {
       try {
@@ -713,6 +754,14 @@ export function indexSingleFile(
     }
     return false;
   }
+  let canonAbs = path.resolve(absPath);
+  try {
+    canonAbs = fs.realpathSync.native(canonAbs);
+  } catch {
+    // keep resolved path
+  }
+  if (!isInsideWorkspace(canonWs, canonAbs)) return false;
+  const relPath = normalizeRelPath(path.relative(canonWs, canonAbs));
   if (relPath.split('/').some((seg) => IGNORE_DIRS.has(seg))) {
     return false;
   }
@@ -1067,10 +1116,13 @@ export function queryCodeGraph(
   options?: { depth?: number },
 ): CodeGraphQueryResult {
   const depth = Math.max(1, Math.min(3, Math.round(options?.depth ?? 1)));
-  const escapeLike = (s: string) => s.replace(/[\\%_]/g, '\\$&');
-  const normTarget = normalizeRelPath(target.trim());
-  const likePattern = `%${escapeLike(normTarget)}%`;
   const rawTrim = target.trim();
+  if (!rawTrim) {
+    return { target, matchedFiles: [], matchedSymbols: [], fusedMemories: [] };
+  }
+  const escapeLike = (s: string) => s.replace(/[\\%_]/g, '\\$&');
+  const normTarget = normalizeRelPath(rawTrim);
+  const likePattern = `%${escapeLike(normTarget)}%`;
   const symLikePattern = `%${escapeLike(rawTrim)}%`;
 
   const fileRows = db

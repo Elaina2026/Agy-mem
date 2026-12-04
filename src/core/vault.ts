@@ -939,7 +939,13 @@ export function syncVaultToDb(vaultDir: string, db: DatabaseSync): VaultSyncResu
   try {
     for (const relPath of files) {
       const absPath = path.join(vaultDir, relPath);
-      const stat = fs.statSync(absPath);
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(absPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw err;
+      }
       const mtimeMs = Math.trunc(stat.mtimeMs);
       const size = stat.size;
       const existing = byPath.get(relPath);
@@ -957,7 +963,13 @@ export function syncVaultToDb(vaultDir: string, db: DatabaseSync): VaultSyncResu
         continue;
       }
 
-      const content = fs.readFileSync(absPath, 'utf8');
+      let content: string;
+      try {
+        content = fs.readFileSync(absPath, 'utf8');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw err;
+      }
       if (relPath.startsWith('01-Sessions/')) {
         restoreCheckpointsFromMarkdown(db, content);
       }

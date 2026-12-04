@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { indexWorkspaceCodeGraph, queryCodeGraph } from '../src/core/codegraph.js';
+import { indexSingleFile, indexWorkspaceCodeGraph, queryCodeGraph } from '../src/core/codegraph.js';
 import { openDb } from '../src/core/db.js';
 import { reindexEmbeddings, upsertEmbedding } from '../src/core/embeddings.js';
 import {
@@ -964,5 +964,237 @@ test('Wave 5 (F-18..F-28, F-31): slugs, redaction, CodeGraph, embeddings model s
     assert.equal(detectGitBranch(wtDir), 'feat/wt-branch');
   } finally {
     cleanup(ws, pd, installDir);
+  }
+});
+
+test('Post-audit fixes: [auto] ERROR/MAX_TURNS, JSON redaction, global DB recovery, Windows case, JSONC, PreInvocation, P3', async () => {
+  const { ws, pd, env } = mkWs('postaudit');
+  const gRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-postaudit-g-'));
+  const gVault = path.join(gRoot, 'global-vault');
+  const gDbPath = path.join(gRoot, 'global.sqlite');
+  const uninitWs = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-postaudit-uninit-'));
+  const preInvJs = path.join(distRoot, 'src', 'hooks', 'pre-invocation.js');
+  const serverJs = path.join(distRoot, 'src', 'mcp', 'server.js');
+  const cliJs = path.join(distRoot, 'src', 'bin', 'cli.js');
+  const prevGV = process.env.AGYMEM_GLOBAL_VAULT;
+  const prevDisableG = process.env.AGYMEM_DISABLE_GLOBAL;
+
+  try {
+    const { vaultDir, dbPath } = resolveStoragePaths(ws);
+    ensureVaultStructure(vaultDir);
+
+    // 1. [auto] ERROR / MAX_TURNS preserves manual checkpoint & doesn't block subsequent Stop auto-checkpoints
+    const db1 = openDb(dbPath);
+    try {
+      saveCheckpoint(ws, db1, vaultDir, {
+        session_id: 'convErr',
+        goal: 'Ship release',
+        current_state: 'Manual milestone saved',
+        next_steps: ['CRITICAL_MANUAL_NEXT'],
+        blockers: ['CRITICAL_MANUAL_BLOCKER'],
+      });
+      db1
+        .prepare("INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, 'file_edit', 'src/a.ts', 'edit a', 0, ?)")
+        .run('convErr', new Date(Date.now() + 1000).toISOString());
+    } finally {
+      db1.close();
+    }
+    runHook(
+      stopJs,
+      { workspacePaths: [ws], conversationId: 'convErr', terminationReason: 'ERROR', lastUserInput: 'Fix error' },
+      env,
+    );
+    const db1b = openDb(dbPath);
+    try {
+      const briefing1 = buildBootBriefing(ws, db1b, vaultDir);
+      assert.ok(briefing1.includes('## Latest Manual Checkpoint'), 'ERROR auto-checkpoint must keep manual section');
+      assert.ok(briefing1.includes('CRITICAL_MANUAL_NEXT'));
+      assert.ok(briefing1.includes('CRITICAL_MANUAL_BLOCKER'));
+      db1b
+        .prepare("INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, 'file_edit', 'src/b.ts', 'edit b', 0, ?)")
+        .run('convErr', new Date(Date.now() + 5000).toISOString());
+    } finally {
+      db1b.close();
+    }
+    runHook(
+      stopJs,
+      { workspacePaths: [ws], conversationId: 'convErr', terminationReason: 'NO_TOOL_CALL', lastUserInput: 'Next turn' },
+      env,
+    );
+    const db1c = openDb(dbPath);
+    try {
+      const cpCount = (db1c.prepare("SELECT COUNT(*) AS c FROM checkpoints WHERE session_id = 'convErr'").get() as { c: number }).c;
+      assert.equal(cpCount, 3, 'Subsequent Stop turn must still create an [auto] checkpoint');
+      // Legacy '[auto (error)]' rows must also be recognized as auto
+      db1c
+        .prepare("INSERT INTO checkpoints (id, session_id, branch, goal, current_state, completed_json, next_steps_json, blockers_json, active_files_json, created_at) VALUES (?, ?, NULL, ?, ?, '[]', '[]', '[]', '[]', ?)")
+        .run('cp_legacy_auto', 'convErr', 'Legacy turn', '[auto (error)] legacy', new Date(Date.now() + 10_000).toISOString());
+      const legacyBriefing = buildBootBriefing(ws, db1c, vaultDir);
+      assert.ok(legacyBriefing.includes('## Latest Manual Checkpoint'), 'Legacy [auto (error)] must not hide manual checkpoint');
+      assert.ok(legacyBriefing.includes('CRITICAL_MANUAL_NEXT'));
+    } finally {
+      db1c.close();
+    }
+
+    // 2. JSON-quoted secret keys redaction & idempotency
+    const jsonSecrets = JSON.stringify({
+      password: 'MySuperSecretPassword123',
+      api_key: 'TopSecretApiKeyValue',
+      db_secret: 'ProdSecret999',
+    });
+    const redJson = redactSecrets(jsonSecrets);
+    assert.equal(redJson.redactedCount, 3);
+    assert.ok(!redJson.text.includes('MySuperSecretPassword123'));
+    assert.ok(!redJson.text.includes('TopSecretApiKeyValue'));
+    assert.ok(!redJson.text.includes('ProdSecret999'));
+    assert.equal(redactSecrets(redJson.text).redactedCount, 0, 'JSON secret redaction must be idempotent');
+
+    // 3. Global DB recovery in buildBootBriefing when global.sqlite is missing
+    ensureVaultStructure(gVault);
+    const gDb = openDb(gDbPath);
+    try {
+      remember(gVault, gDb, gVault, {
+        title: 'Global Rule Recovery Pin',
+        type: 'pin',
+        body: 'UniqueGlobalPinTokenXYZ',
+        importance: 5,
+      });
+    } finally {
+      gDb.close();
+    }
+    fs.unlinkSync(gDbPath);
+    process.env.AGYMEM_GLOBAL_VAULT = gVault;
+    delete process.env.AGYMEM_DISABLE_GLOBAL;
+    const db3 = openDb(dbPath);
+    try {
+      const b3 = buildBootBriefing(ws, db3, vaultDir);
+      assert.ok(fs.existsSync(gDbPath), 'buildBootBriefing must rebuild missing global.sqlite');
+      assert.ok(b3.includes('Global Rule Recovery Pin'));
+    } finally {
+      db3.close();
+    }
+
+    // 4. Windows case-variant single-file indexing & 5. tsconfig trailing comma + comment + empty queryCodeGraph
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'tsconfig.json'),
+      [
+        '{',
+        '  "compilerOptions": {',
+        '    "baseUrl": ".",',
+        '    "paths": {',
+        '      "@/*": ["src/*"], // trailing comma + line comment',
+        '      /* block comment before close */',
+        '    }',
+        '  }',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(ws, 'src', 'Auth.ts'), 'export function loginUser() { return 1; }\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'src', 'Consumer.ts'), 'import { loginUser } from "@/Auth";\nexport const v = loginUser();\n', 'utf8');
+    const db4 = openDb(dbPath);
+    try {
+      indexWorkspaceCodeGraph(ws, db4, { exportVaultNotes: false });
+      const edges = db4.prepare("SELECT source_file, target_file FROM code_edges WHERE source_file = 'src/Consumer.ts'").all() as Array<{ source_file: string; target_file: string }>;
+      assert.ok(edges.some((e) => e.target_file === 'src/Auth.ts'), 'tsconfig trailing comma + comments must still resolve @/*');
+
+      indexSingleFile(ws, path.join(ws, 'src', 'auth.ts'), db4, true);
+      const authRows = db4.prepare("SELECT path FROM code_files WHERE LOWER(path) = 'src/auth.ts'").all() as Array<{ path: string }>;
+      if (process.platform === 'win32') {
+        assert.equal(authRows.length, 1, 'Windows case-variant edit must not create duplicate code_files row');
+        fs.unlinkSync(path.join(ws, 'src', 'Auth.ts'));
+        indexSingleFile(ws, path.join(ws, 'src', 'auth.ts'), db4, true);
+        const afterDel = db4.prepare("SELECT path FROM code_files WHERE LOWER(path) = 'src/auth.ts'").all();
+        assert.equal(afterDel.length, 0, 'Windows case-variant delete must remove code_files row');
+      }
+
+      assert.equal(queryCodeGraph(ws, db4, '').matchedFiles.length, 0, 'Empty queryCodeGraph must return empty results');
+      assert.equal(queryCodeGraph(ws, db4, '   ').matchedFiles.length, 0);
+
+      // 6. PreInvocation absolute path hints + false-positive guard
+      remember(ws, db4, vaultDir, {
+        title: 'DB Core Invariant',
+        type: 'pin',
+        body: 'Watch SQLite lock order',
+        files: ['src/core/db.ts'],
+        importance: 5,
+      });
+      remember(ws, db4, vaultDir, {
+        title: 'Web Index Invariant',
+        type: 'pin',
+        body: 'Watch web/index.ts',
+        files: ['web/index.ts'],
+        importance: 5,
+      });
+    } finally {
+      db4.close();
+    }
+
+    const preWinAbs = runHook(
+      preInvJs,
+      { workspacePaths: [ws], conversationId: 'convPreAbs1', lastUserInput: 'Inspect C:\\Users\\Admin\\repo\\src\\core\\db.ts' },
+      env,
+    );
+    assert.match(preWinAbs, /DB Core Invariant/);
+    const prePosixAbs = runHook(
+      preInvJs,
+      { workspacePaths: [ws], conversationId: 'convPreAbs2', lastUserInput: 'Inspect /Users/me/repo/src/core/db.ts' },
+      env,
+    );
+    assert.match(prePosixAbs, /DB Core Invariant/);
+    const preFalse = runHook(
+      preInvJs,
+      { workspacePaths: [ws], conversationId: 'convPreFalse', lastUserInput: 'Inspect api/index.ts' },
+      env,
+    );
+    assert.equal(preFalse, '{}');
+
+    // 7. P3: CLI search --all on uninitialized workspace + MCP validation
+    const cliSearchOut = execFileSync(
+      process.execPath,
+      ['--no-warnings', cliJs, 'search', 'UniqueGlobalPinTokenXYZ', uninitWs, '--all'],
+      { env: { ...env, AGYMEM_GLOBAL_VAULT: gVault }, encoding: 'utf8' },
+    );
+    const cliParsed = JSON.parse(cliSearchOut) as { scope: string; items: Array<{ title: string; scope: string }> };
+    assert.equal(cliParsed.scope, 'all');
+    assert.ok(cliParsed.items.some((i) => i.title === 'Global Rule Recovery Pin' && i.scope === 'global'));
+
+    const mcpResps = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--no-warnings', serverJs], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...env, AGYMEM_DISABLE_GLOBAL: '1' },
+      });
+      const resps: Array<Record<string, unknown>> = [];
+      let buf = '';
+      child.stdout.on('data', (c) => {
+        buf += c.toString('utf8');
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        for (const l of lines) if (l.trim()) resps.push(JSON.parse(l));
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) reject(new Error(`MCP exited ${code}`));
+        else resolve(resps);
+      });
+      for (const line of [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'agymem_checkpoint', arguments: { workspace: ws, goal: '  ', current_state: '' } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'agymem_get', arguments: { workspace: ws, ids: [123, null] } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'agymem_recall', arguments: { workspace: ws, tags: [123, 'ok'] } } }),
+      ]) {
+        child.stdin.write(line + '\n');
+      }
+      child.stdin.end();
+    });
+    assert.equal((mcpResps.find((r) => r.id === 1)?.result as { isError?: boolean })?.isError, true, 'Empty checkpoint goal/state must error');
+    assert.notEqual((mcpResps.find((r) => r.id === 2)?.result as { isError?: boolean })?.isError, true, 'Non-string ids must not throw TypeError');
+    assert.notEqual((mcpResps.find((r) => r.id === 3)?.result as { isError?: boolean })?.isError, true, 'Non-string tags must not throw TypeError');
+  } finally {
+    if (prevGV === undefined) delete process.env.AGYMEM_GLOBAL_VAULT;
+    else process.env.AGYMEM_GLOBAL_VAULT = prevGV;
+    if (prevDisableG === undefined) delete process.env.AGYMEM_DISABLE_GLOBAL;
+    else process.env.AGYMEM_DISABLE_GLOBAL = prevDisableG;
+    cleanup(ws, pd, gRoot, uninitWs);
   }
 });

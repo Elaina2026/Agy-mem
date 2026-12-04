@@ -61,7 +61,7 @@ function main(): void {
         const earliest = pending[0].created_at;
         const maxId = pending[pending.length - 1].id;
         const manualCp = db
-          .prepare("SELECT 1 FROM checkpoints WHERE session_id = ? AND created_at >= ? AND current_state NOT LIKE '[auto]%' LIMIT 1")
+          .prepare("SELECT 1 FROM checkpoints WHERE session_id = ? AND created_at >= ? AND current_state NOT LIKE '[auto%' LIMIT 1")
           .get(sessionId, earliest);
 
         if (manualCp || isAbort) {
@@ -112,9 +112,9 @@ function main(): void {
           const collapsedGoal = redactSecrets(rawGoal.replace(/\s+/g, ' ').trim()).text.slice(0, 200);
           const autoPrefix =
             reason === 'MAX_TURNS'
-              ? '[auto (max-turns)]'
+              ? '[auto] (max-turns)'
               : reason === 'ERROR'
-                ? '[auto (error)]'
+                ? '[auto] (error)'
                 : '[auto]';
 
           saveCheckpoint(workspace, db, vaultDir, {

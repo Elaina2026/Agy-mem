@@ -383,8 +383,8 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
       case 'agymem_recall': {
         const result = await recallHybrid(globalPaths.vaultDir, gDb, {
           query: typeof args.query === 'string' ? args.query : undefined,
-          type: typeof args.type === 'string' ? (args.type as MemoryType) : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          type: args.type !== undefined ? validateMemoryType(args.type, 'decision') : undefined,
+          tags: filterStringArray(args.tags),
           file: typeof args.file === 'string' ? args.file : undefined,
           symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
           status: typeof args.status === 'string' ? (args.status as MemoryStatus) : undefined,
@@ -404,7 +404,7 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
         );
       }
       case 'agymem_get': {
-        const ids = Array.isArray(args.ids) ? (args.ids as string[]) : [];
+        const ids = filterStringArray(args.ids) ?? [];
         return JSON.stringify({ scope: 'global', items: getMemoriesByIds(gDb, ids) }, null, 2);
       }
       case 'agymem_forget': {
@@ -588,8 +588,8 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
       case 'agymem_recall': {
         const recallOpts = {
           query: typeof args.query === 'string' ? args.query : undefined,
-          type: typeof args.type === 'string' ? (args.type as MemoryType) : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          type: args.type !== undefined ? validateMemoryType(args.type, 'decision') : undefined,
+          tags: filterStringArray(args.tags),
           file: typeof args.file === 'string' ? args.file : undefined,
           symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
           status: typeof args.status === 'string' ? (args.status as MemoryStatus) : undefined,
@@ -633,18 +633,20 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
         return JSON.stringify(wsResult, null, 2);
       }
       case 'agymem_get': {
-        const ids = Array.isArray(args.ids) ? (args.ids as string[]) : [];
+        const ids = filterStringArray(args.ids) ?? [];
         return JSON.stringify({ items: getMemoriesByIds(db, ids) }, null, 2);
       }
       case 'agymem_checkpoint': {
+        const goal = requireNonEmptyText(args.goal, 'goal');
+        const current_state = requireNonEmptyText(args.current_state, 'current_state');
         const res = saveCheckpoint(workspace, db, vaultDir, {
           session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
-          goal: String(args.goal || ''),
-          current_state: String(args.current_state || ''),
-          completed: Array.isArray(args.completed) ? (args.completed as string[]) : undefined,
-          next_steps: Array.isArray(args.next_steps) ? (args.next_steps as string[]) : undefined,
-          blockers: Array.isArray(args.blockers) ? (args.blockers as string[]) : undefined,
-          active_files: Array.isArray(args.active_files) ? (args.active_files as string[]) : undefined,
+          goal,
+          current_state,
+          completed: filterStringArray(args.completed),
+          next_steps: filterStringArray(args.next_steps),
+          blockers: filterStringArray(args.blockers),
+          active_files: filterStringArray(args.active_files),
         });
         return JSON.stringify(res, null, 2);
       }

@@ -29,7 +29,7 @@ function printHelp(): void {
   console.log(`Agy-mem CLI v2.4.0
 Usage:
   agy-mem boot [workspace] [--goal "..."] [--file <path>] [--max-tokens N]
-  agy-mem remember [workspace] --title "..." --type <type> --body "..." [--importance N] [--tags a,b] [--files x,y] [--symbols s1,s2] [--scope workspace|global] [--dedupe warn|update]
+  agy-mem remember [workspace] --title "..." --type <type> --body "..." [--id <id>] [--importance N] [--tags a,b] [--files x,y] [--symbols s1,s2] [--links a,b] [--supersedes <id>] [--scope workspace|global] [--dedupe warn|update]
   agy-mem search <query> [workspace] [--global|--all] [--mode compact|full] [--limit N]
   agy-mem query <target> [workspace] [--depth N]
   agy-mem index [workspace] [--no-vault]
@@ -169,6 +169,31 @@ async function cmdSearch(args: string[]): Promise<void> {
   const ws = resolveCliWorkspace(positionals[1]);
   const { dbPath } = resolveStoragePaths(ws);
   if (!fs.existsSync(dbPath)) {
+    if (flags.get('all')) {
+      const gp = resolveGlobalStoragePaths();
+      if (gp && fs.existsSync(gp.dbPath)) {
+        const gDb = openDb(gp.dbPath);
+        try {
+          const gRes = await recallHybrid(gp.vaultDir, gDb, { query, maxTokens: 1000, limit, mode });
+          console.log(
+            JSON.stringify(
+              {
+                scope: 'all',
+                items: gRes.items.map((i) => ({ ...i, scope: 'global' as const })),
+                totalTokens: gRes.totalTokens,
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        } finally {
+          gDb.close();
+        }
+      }
+      console.log(JSON.stringify({ scope: 'all', initialized: false, items: [], totalTokens: 0 }, null, 2));
+      return;
+    }
     console.log(JSON.stringify({ initialized: false, workspace: ws, items: [], totalTokens: 0 }, null, 2));
     return;
   }

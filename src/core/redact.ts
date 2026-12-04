@@ -49,7 +49,7 @@ const REDACTION_RULES: Array<{ re: RegExp; replacer: string | ((...args: string[
     replacer: '$1<REDACTED>$2',
   },
   {
-    re: /((?:[A-Za-z0-9_]*_)?(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|private_key)\s*[:=]\s*)(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([^\s"'`,;]{6,}))/gi,
+    re: /((?:[A-Za-z0-9_]*_)?(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|private_key)["']?\s*[:=]\s*)(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([^\s"'`,;]{6,}))/gi,
     replacer: (_m: string, p1: string, dq?: string, sq?: string, bare?: string) => {
       const val = dq ?? sq ?? bare ?? '';
       if (
