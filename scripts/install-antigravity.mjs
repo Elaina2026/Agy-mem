@@ -48,6 +48,15 @@ const mcpConfig = {
         '--no-warnings',
         path.join(targetPluginDir, 'dist', 'src', 'mcp', 'server.js'),
       ],
+      tools: {
+        agymem_boot: { eager: true },
+        agymem_remember: { eager: true },
+        agymem_recall: { eager: true },
+        agymem_get: { eager: true },
+        agymem_reflect: { eager: true },
+        agymem_checkpoint: { eager: true },
+        agymem_codegraph_query: { eager: true },
+      },
     },
   },
 };

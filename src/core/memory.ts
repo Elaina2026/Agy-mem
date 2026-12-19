@@ -74,11 +74,95 @@ export interface RecallInput {
   symbol?: string;
   branch?: string;
   status?: MemoryStatus;
+  since?: string;
+  until?: string;
+  budget?: 'low' | 'mid' | 'high';
   limit?: number;
   maxTokens?: number;
   mode?: 'compact' | 'full';
   trackAccess?: boolean;
 }
+
+export interface ReflectInput {
+  topic?: string;
+  file?: string;
+  symbol?: string;
+  since?: string;
+  until?: string;
+  maxTokens?: number;
+}
+
+export interface ReflectEntry {
+  id: string;
+  title: string;
+  type: MemoryType;
+  importance: number;
+  snippet: string;
+  files: string[];
+  updated_at: string;
+}
+
+export interface ReflectConflict {
+  type: 'contradiction' | 'overlapping_decisions';
+  ids: string[];
+  reason: string;
+}
+
+export interface ReflectResult {
+  topic: string;
+  invariants: ReflectEntry[];
+  decisions: ReflectEntry[];
+  supersededHistory: ReflectEntry[];
+  experiences: ReflectEntry[];
+  recentFailures: Array<{ session_id: string; summary: string; created_at: string }>;
+  potentialConflicts: ReflectConflict[];
+  blastRadius: {
+    file: string;
+    importersCount: number;
+    callersCount: number;
+    topImporters: string[];
+  } | null;
+  totalTokens: number;
+}
+
+export function parseTimeSpec(spec?: string, endOfDayIfDateOnly = false): string | null {
+  if (!spec || typeof spec !== 'string') return null;
+  const trimmed = spec.trim();
+  if (!trimmed) return null;
+
+  const relMatch = trimmed.match(/^(\d+)\s*(m|h|d|w|mo)$/i);
+  if (relMatch) {
+    const amount = Number(relMatch[1]);
+    const unit = relMatch[2].toLowerCase();
+    if (!Number.isFinite(amount) || amount < 0) return null;
+    const msPerUnit =
+      unit === 'm'
+        ? 60_000
+        : unit === 'h'
+          ? 3_600_000
+          : unit === 'd'
+            ? 86_400_000
+            : unit === 'w'
+              ? 7 * 86_400_000
+              : 30 * 86_400_000;
+    return new Date(Date.now() - amount * msPerUnit).toISOString();
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const suffix = endOfDayIfDateOnly ? 'T23:59:59.999Z' : 'T00:00:00.000Z';
+    const ms = Date.parse(trimmed + suffix);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+const BUDGET_PRESETS: Record<'low' | 'mid' | 'high', { mode: 'compact' | 'full'; limit: number; maxTokens: number }> = {
+  low: { mode: 'compact', limit: 5, maxTokens: 400 },
+  mid: { mode: 'compact', limit: 10, maxTokens: 800 },
+  high: { mode: 'full', limit: 15, maxTokens: 1800 },
+};
 
 export interface RecallResultItem {
   id: string;
@@ -410,8 +494,11 @@ function scoreRecallCandidates(
   queryEmbedding?: number[] | null,
 ): { items: RecallResultItem[]; totalTokens: number } {
   const status = input.status ?? 'active';
-  const limit = Math.max(1, Math.min(50, input.limit ?? 10));
-  const maxTokens = Math.max(100, input.maxTokens ?? 800);
+  const preset = input.budget ? BUDGET_PRESETS[input.budget] : undefined;
+  const limit = Math.max(1, Math.min(50, input.limit ?? preset?.limit ?? 10));
+  const maxTokens = Math.max(100, input.maxTokens ?? preset?.maxTokens ?? 800);
+  const sinceIso = parseTimeSpec(input.since, false);
+  const untilIso = parseTimeSpec(input.until, true);
 
   const ftsScores = new Map<string, number>();
   const ftsQuery = input.query ? sanitizeFtsQuery(input.query) : '';
@@ -487,6 +574,14 @@ function scoreRecallCandidates(
     fallbackSql += ' AND type = ?';
     fallbackParams.push(input.type);
   }
+  if (sinceIso) {
+    fallbackSql += ' AND updated_at >= ?';
+    fallbackParams.push(sinceIso);
+  }
+  if (untilIso) {
+    fallbackSql += ' AND updated_at <= ?';
+    fallbackParams.push(untilIso);
+  }
   fallbackSql += ' ORDER BY importance DESC, updated_at DESC LIMIT 120';
   const fallbackRows = db.prepare(fallbackSql).all(...fallbackParams) as Array<{ id: string }>;
   for (const r of fallbackRows) candidateIds.add(r.id);
@@ -526,11 +621,14 @@ function scoreRecallCandidates(
   const filterTags = new Set((input.tags ?? []).map((t) => t.replace(/^#/, '').toLowerCase()));
   const qNoAccent = input.query ? stripAccents(input.query).trim() : '';
   const activeBranch = input.branch ?? detectGitBranch(workspace);
-  const mode = input.mode ?? 'full';
+  const mode = input.mode ?? preset?.mode ?? 'full';
 
   const scored: Array<{ rec: MemoryRecord; score: number }> = [];
   for (const row of allRows) {
     const rec = rowToRecord(row);
+
+    if (sinceIso && rec.updated_at < sinceIso) continue;
+    if (untilIso && rec.updated_at > untilIso) continue;
 
     if (filterTags.size > 0) {
       const recTags = new Set(rec.tags.map((t) => t.toLowerCase()));
@@ -714,6 +812,194 @@ export async function recallHybrid(
     if (emb) queryVec = emb.vector;
   }
   return scoreRecallCandidates(workspace, db, input, queryVec);
+}
+
+function toReflectEntry(item: RecallResultItem): ReflectEntry {
+  return {
+    id: item.id,
+    title: item.title,
+    type: item.type,
+    importance: item.importance,
+    snippet: item.body.replace(/\s+/g, ' ').trim().slice(0, 200),
+    files: item.files,
+    updated_at: item.updated_at,
+  };
+}
+
+export function reflectMemory(
+  workspace: string,
+  db: DatabaseSync,
+  input: ReflectInput = {},
+): ReflectResult {
+  const maxTokens = Math.max(200, Math.min(4000, input.maxTokens ?? 900));
+  const topic = (input.topic ?? '').trim();
+  const normFile = input.file ? normalizeRelPath(input.file) : '';
+
+  const activeRes = recall(workspace, db, {
+    query: topic || undefined,
+    file: normFile || undefined,
+    symbol: input.symbol,
+    since: input.since,
+    until: input.until,
+    limit: 25,
+    maxTokens: 4000,
+    mode: 'full',
+    trackAccess: false,
+  });
+
+  const invariants = activeRes.items
+    .filter((i) => i.type === 'pin' || i.type === 'architecture')
+    .slice(0, 8)
+    .map(toReflectEntry);
+  const decisions = activeRes.items
+    .filter((i) => i.type === 'decision')
+    .slice(0, 8)
+    .map(toReflectEntry);
+  const experiences = activeRes.items
+    .filter((i) => i.type === 'bug' || i.type === 'lesson')
+    .slice(0, 8)
+    .map(toReflectEntry);
+
+  const supersededRes = recall(workspace, db, {
+    query: topic || undefined,
+    file: normFile || undefined,
+    symbol: input.symbol,
+    since: input.since,
+    until: input.until,
+    status: 'superseded',
+    limit: 5,
+    maxTokens: 1500,
+    mode: 'full',
+    trackAccess: false,
+  });
+  const supersededHistory = supersededRes.items.slice(0, 5).map(toReflectEntry);
+
+  const sinceIso = parseTimeSpec(input.since, false);
+  const untilIso = parseTimeSpec(input.until, true);
+  let recentFailures: Array<{ session_id: string; summary: string; created_at: string }> = [];
+  try {
+    const rawEvents = db
+      .prepare(
+        "SELECT session_id, summary, created_at FROM events WHERE event_type = 'cmd_error' ORDER BY id DESC LIMIT 40",
+      )
+      .all() as Array<{ session_id: string; summary: string; created_at: string }>;
+    const needle = (normFile || topic).toLowerCase();
+    recentFailures = rawEvents
+      .filter((ev) => {
+        if (sinceIso && ev.created_at < sinceIso) return false;
+        if (untilIso && ev.created_at > untilIso) return false;
+        if (needle && !ev.summary.toLowerCase().includes(needle)) return false;
+        return true;
+      })
+      .slice(0, 5);
+    if (recentFailures.length === 0 && !needle) {
+      recentFailures = rawEvents.slice(0, 5);
+    }
+  } catch {
+    // Non-fatal if events table unavailable
+  }
+
+  // Detect contradictions and overlapping unsuperseded decisions
+  const potentialConflicts: ReflectConflict[] = [];
+  const activeFull = activeRes.items;
+  const supersededSet = new Set(supersededHistory.map((s) => s.id));
+  for (let i = 0; i < activeFull.length && potentialConflicts.length < 5; i++) {
+    const a = activeFull[i];
+    for (let j = i + 1; j < activeFull.length && potentialConflicts.length < 5; j++) {
+      const b = activeFull[j];
+      if (a.type !== b.type) continue;
+      const sharedFiles = a.files.filter((f) => b.files.includes(f));
+      const sim = Math.max(titleTokenJaccard(a.title, b.title), trigramSimilarity(a.title, b.title));
+      if (
+        (sharedFiles.length > 0 || sim >= 0.55) &&
+        hasConflictingTokens(a.title, b.title)
+      ) {
+        potentialConflicts.push({
+          type: 'contradiction',
+          ids: [a.id, b.id],
+          reason: `Conflicting active ${a.type} notes: "${a.title}" vs "${b.title}"`,
+        });
+      } else if (
+        a.type === 'decision' &&
+        sharedFiles.length > 0 &&
+        !supersededSet.has(a.id) &&
+        !supersededSet.has(b.id)
+      ) {
+        potentialConflicts.push({
+          type: 'overlapping_decisions',
+          ids: [a.id, b.id],
+          reason: `Both active decisions reference ${sharedFiles[0]} without superseding: "${a.title}" & "${b.title}"`,
+        });
+      }
+    }
+  }
+
+  let blastRadius: ReflectResult['blastRadius'] = null;
+  const candidateFile = normFile || (topic ? normalizeRelPath(topic) : '');
+  if (candidateFile) {
+    try {
+      const cf = db
+        .prepare('SELECT path FROM code_files WHERE path = ?')
+        .get(candidateFile) as { path: string } | undefined;
+      if (cf) {
+        const importers = (
+          db
+            .prepare("SELECT source_file FROM code_edges WHERE target_file = ? AND relation = 'imports'")
+            .all(cf.path) as Array<{ source_file: string }>
+        ).map((r) => r.source_file);
+        const callersCount = (
+          db
+            .prepare("SELECT COUNT(*) AS c FROM code_edges WHERE target_file = ? AND relation = 'calls'")
+            .get(cf.path) as { c: number }
+        ).c;
+        blastRadius = {
+          file: cf.path,
+          importersCount: importers.length,
+          callersCount,
+          topImporters: importers.slice(0, 5),
+        };
+      }
+    } catch {
+      // Non-fatal if code tables absent
+    }
+  }
+
+  // Enforce token budget cleanly by trimming lower-priority lists first
+  const calcTokens = () =>
+    estimateTokens(
+      JSON.stringify({
+        topic,
+        invariants,
+        decisions,
+        supersededHistory,
+        experiences,
+        recentFailures,
+        potentialConflicts,
+        blastRadius,
+      }),
+    );
+
+  while (calcTokens() > maxTokens) {
+    if (recentFailures.length > 0) recentFailures.pop();
+    else if (supersededHistory.length > 0) supersededHistory.pop();
+    else if (experiences.length > 1) experiences.pop();
+    else if (decisions.length > 1) decisions.pop();
+    else if (invariants.length > 1) invariants.pop();
+    else if (potentialConflicts.length > 1) potentialConflicts.pop();
+    else break;
+  }
+
+  return {
+    topic,
+    invariants,
+    decisions,
+    supersededHistory,
+    experiences,
+    recentFailures,
+    potentialConflicts,
+    blastRadius,
+    totalTokens: calcTokens(),
+  };
 }
 
 export function saveCheckpoint(

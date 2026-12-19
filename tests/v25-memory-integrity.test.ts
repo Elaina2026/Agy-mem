@@ -13,7 +13,9 @@ import {
   buildBootBriefing,
   consolidateMemory,
   forgetMemory,
+  parseTimeSpec,
   recall,
+  reflectMemory,
   remember,
   saveCheckpoint,
 } from '../src/core/memory.js';
@@ -1205,5 +1207,176 @@ test('Post-audit fixes: [auto] ERROR/MAX_TURNS, JSON redaction, global DB recove
     if (prevDisableG === undefined) delete process.env.AGYMEM_DISABLE_GLOBAL;
     else process.env.AGYMEM_DISABLE_GLOBAL = prevDisableG;
     cleanup(ws, pd, gRoot, uninitWs);
+  }
+});
+
+test('Hindsight-inspired features & eager MCP manifests: since/until, budget, reflect, CLI, mcp_config/hooks', async () => {
+  const { ws, pd, env } = mkWs('hindsight');
+  const uninitWs = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-hs-uninit-'));
+  const installDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-hs-inst-'));
+  const cliJs = path.join(distRoot, 'src', 'bin', 'cli.js');
+  const serverJs = path.join(distRoot, 'src', 'mcp', 'server.js');
+  const repoRoot = path.resolve(distRoot, '..');
+  try {
+    // 1. parseTimeSpec
+    assert.equal(parseTimeSpec(''), null);
+    assert.equal(parseTimeSpec('not-a-date'), null);
+    assert.equal(parseTimeSpec('2026-12-01', false), '2026-12-01T00:00:00.000Z');
+    assert.equal(parseTimeSpec('2026-12-01', true), '2026-12-01T23:59:59.999Z');
+    const sevenDaysAgo = parseTimeSpec('7d');
+    assert.ok(sevenDaysAgo !== null);
+    assert.ok(Date.now() - Date.parse(sevenDaysAgo) >= 7 * 86_400_000 - 5000);
+
+    const { vaultDir, dbPath } = resolveStoragePaths(ws);
+    ensureVaultStructure(vaultDir);
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'src', 'auth.ts'), 'export function verifyAuth() { return true; }\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'src', 'routes.ts'), "import { verifyAuth } from './auth';\nexport const ok = verifyAuth();\n", 'utf8');
+
+    const db = openDb(dbPath);
+    try {
+      indexWorkspaceCodeGraph(ws, db, { exportVaultNotes: false });
+
+      // Create old + recent memories, superseded decision, conflicting decision, bug, and cmd_error
+      const oldMem = remember(ws, db, vaultDir, {
+        title: 'Old auth note',
+        type: 'decision',
+        body: 'Legacy auth approach',
+        files: ['src/auth.ts'],
+      });
+      db.prepare('UPDATE memories SET updated_at = ? WHERE id = ?').run('2025-01-15T12:00:00.000Z', oldMem.id);
+
+      const supOld = remember(ws, db, vaultDir, {
+        title: 'Use sessions for auth',
+        type: 'decision',
+        body: 'Old session design',
+        files: ['src/auth.ts'],
+      });
+      remember(ws, db, vaultDir, {
+        title: 'Use JWT for auth',
+        type: 'decision',
+        body: 'New stateless JWT design',
+        files: ['src/auth.ts'],
+        supersedes: supOld.id,
+      });
+      remember(ws, db, vaultDir, {
+        title: 'Disable JWT cache',
+        type: 'decision',
+        body: 'Keep JWT cache disabled',
+        files: ['src/auth.ts'],
+      });
+      remember(ws, db, vaultDir, {
+        title: 'Enable JWT cache',
+        type: 'decision',
+        body: 'Allow JWT cache enabled',
+        files: ['src/auth.ts'],
+      });
+      remember(ws, db, vaultDir, {
+        title: 'Auth invariant',
+        type: 'pin',
+        body: 'Always verify token signature in src/auth.ts',
+        files: ['src/auth.ts'],
+      });
+      remember(ws, db, vaultDir, {
+        title: 'Auth timeout bug',
+        type: 'bug',
+        body: 'Fixed clock skew timeout in verifyAuth',
+        files: ['src/auth.ts'],
+      });
+      db.prepare("INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES (?, 'cmd_error', 'src/auth.ts', 'npm test src/auth.ts -> exit code 1', 0, ?)").run(
+        'conv-hs',
+        new Date().toISOString(),
+      );
+
+      // 2. Temporal recall: since / until (date-only inclusive)
+      const recentOnly = recall(ws, db, { query: 'auth', since: '7d', trackAccess: false });
+      assert.ok(!recentOnly.items.some((i) => i.id === oldMem.id), 'since=7d must exclude 2025 note');
+      const oldOnly = recall(ws, db, { query: 'auth', since: '2025-01-15', until: '2025-01-15', trackAccess: false });
+      assert.ok(oldOnly.items.some((i) => i.id === oldMem.id), 'date-only until must be inclusive end-of-day');
+      assert.equal(oldOnly.items.length, 1);
+
+      // 3. Budget presets
+      const lowRes = recall(ws, db, { query: 'auth', budget: 'low', trackAccess: false });
+      assert.ok(lowRes.items.length <= 5);
+      const highRes = recall(ws, db, { query: 'auth', budget: 'high', trackAccess: false });
+      assert.ok(highRes.items.some((i) => i.body.includes('Always verify token signature')));
+
+      // 4. reflectMemory
+      const ref = reflectMemory(ws, db, { topic: 'auth', file: 'src/auth.ts' });
+      assert.ok(ref.invariants.some((i) => i.title === 'Auth invariant'));
+      assert.ok(ref.decisions.some((d) => d.title === 'Use JWT for auth'));
+      assert.ok(ref.supersededHistory.some((s) => s.id === supOld.id));
+      assert.ok(ref.experiences.some((e) => e.title === 'Auth timeout bug'));
+      assert.ok(ref.recentFailures.some((f) => f.summary.includes('src/auth.ts')));
+      assert.ok(ref.potentialConflicts.some((c) => c.type === 'contradiction'));
+      assert.ok(ref.blastRadius !== null && ref.blastRadius.importersCount >= 1);
+    } finally {
+      db.close();
+    }
+
+    // 5. MCP agymem_reflect (initialized & uninitialized)
+    const mcpResps = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--no-warnings', serverJs], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...env, AGYMEM_DISABLE_GLOBAL: '1' },
+      });
+      const resps: Array<Record<string, unknown>> = [];
+      let buf = '';
+      child.stdout.on('data', (c) => {
+        buf += c.toString('utf8');
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        for (const l of lines) if (l.trim()) resps.push(JSON.parse(l));
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) reject(new Error(`MCP exited ${code}`));
+        else resolve(resps);
+      });
+      for (const req of [
+        { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'agymem_reflect', arguments: { workspace: ws, topic: 'auth', file: 'src/auth.ts' } } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'agymem_reflect', arguments: { workspace: uninitWs, topic: 'auth' } } },
+        { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'agymem_recall', arguments: { workspace: ws, query: 'auth', since: '7d', budget: 'low' } } },
+      ]) {
+        child.stdin.write(JSON.stringify(req) + '\n');
+      }
+      child.stdin.end();
+    });
+    const rInit = JSON.parse(((mcpResps.find((r) => r.id === 1)?.result as { content: Array<{ text: string }> }).content[0].text)) as { invariants: unknown[]; blastRadius: { importersCount: number } };
+    assert.ok(rInit.invariants.length >= 1);
+    assert.ok(rInit.blastRadius.importersCount >= 1);
+    const rUninit = JSON.parse(((mcpResps.find((r) => r.id === 2)?.result as { content: Array<{ text: string }> }).content[0].text)) as { initialized: boolean };
+    assert.equal(rUninit.initialized, false);
+    const rLow = JSON.parse(((mcpResps.find((r) => r.id === 3)?.result as { content: Array<{ text: string }> }).content[0].text)) as { items: unknown[] };
+    assert.ok(rLow.items.length <= 5);
+
+    // 6. CLI reflect & search --since
+    const cliRef = JSON.parse(
+      execFileSync(process.execPath, ['--no-warnings', cliJs, 'reflect', 'auth', ws, '--file', 'src/auth.ts'], { env, encoding: 'utf8' }),
+    ) as { invariants: Array<{ title: string }> };
+    assert.ok(cliRef.invariants.some((i) => i.title === 'Auth invariant'));
+    const cliSearch = JSON.parse(
+      execFileSync(process.execPath, ['--no-warnings', cliJs, 'search', 'auth', ws, '--since', '7d', '--budget', 'low'], { env, encoding: 'utf8' }),
+    ) as { items: Array<{ title: string }> };
+    assert.ok(!cliSearch.items.some((i) => i.title === 'Old auth note'));
+
+    // 7. Repo-root manifests & installer eager tools check
+    const rootMcp = JSON.parse(fs.readFileSync(path.join(repoRoot, 'mcp_config.json'), 'utf8')) as {
+      mcpServers: { 'agy-mem': { tools: Record<string, { eager?: boolean }> } };
+    };
+    assert.equal(rootMcp.mcpServers['agy-mem'].tools.agymem_reflect.eager, true);
+    assert.equal(rootMcp.mcpServers['agy-mem'].tools.agymem_remember.eager, true);
+    assert.ok(fs.existsSync(path.join(repoRoot, 'hooks.json')));
+
+    execFileSync(process.execPath, ['--no-warnings', path.join(repoRoot, 'scripts', 'install-antigravity.mjs')], {
+      env: { ...env, AGYMEM_INSTALL_DIR: installDir },
+      encoding: 'utf8',
+    });
+    const instMcp = JSON.parse(fs.readFileSync(path.join(installDir, 'mcp_config.json'), 'utf8')) as {
+      mcpServers: { 'agy-mem': { tools: Record<string, { eager?: boolean }> } };
+    };
+    assert.equal(instMcp.mcpServers['agy-mem'].tools.agymem_reflect.eager, true);
+  } finally {
+    cleanup(ws, pd, uninitWs, installDir);
   }
 });

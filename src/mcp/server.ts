@@ -11,6 +11,7 @@ import {
   getMemoriesByIds,
   recallHybrid,
   RecallResultItem,
+  reflectMemory,
   remember,
   saveCheckpoint,
 } from '../core/memory.js';
@@ -44,6 +45,13 @@ function validateOptionalMemoryType(raw: unknown): MemoryType | undefined {
 
 function validateOptionalMemoryStatus(raw: unknown): MemoryStatus | undefined {
   if (raw === 'active' || raw === 'superseded' || raw === 'resolved' || raw === 'archived') {
+    return raw;
+  }
+  return undefined;
+}
+
+function validateOptionalBudget(raw: unknown): 'low' | 'mid' | 'high' | undefined {
+  if (raw === 'low' || raw === 'mid' || raw === 'high') {
     return raw;
   }
   return undefined;
@@ -146,6 +154,19 @@ const TOOLS = [
         file: { type: 'string', description: 'Boost memories linked to this file and its CodeGraph neighbors' },
         symbol: { type: 'string', description: 'Boost memories linked to this symbol' },
         status: { type: 'string', enum: ['active', 'superseded', 'resolved', 'archived'] },
+        since: {
+          type: 'string',
+          description: 'Filter updated_at >= time (relative like "24h", "7d", "2w", "1mo", or ISO date/datetime)',
+        },
+        until: {
+          type: 'string',
+          description: 'Filter updated_at <= time (relative like "1d", or ISO date/datetime; date-only is end-of-day inclusive)',
+        },
+        budget: {
+          type: 'string',
+          enum: ['low', 'mid', 'high'],
+          description: 'Preset retrieval budget: low (compact, 5, 400 tok), mid (compact, 10, 800 tok), high (full, 15, 1800 tok)',
+        },
         mode: {
           type: 'string',
           enum: ['compact', 'full'],
@@ -154,6 +175,28 @@ const TOOLS = [
         branch: { type: 'string', description: 'Optional git branch override' },
         limit: { type: 'number', description: 'Max items (default 10)' },
         maxTokens: { type: 'number', description: 'Token budget (default 800)' },
+      },
+    },
+  },
+  {
+    name: 'agymem_reflect',
+    description:
+      'Synthesize a structured brief for a topic or file (Hindsight-style): pinned invariants, active decisions, superseded history, bug/lesson experiences, recent cmd_error failures, potential conflicts, and CodeGraph blast radius.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string' },
+        scope: {
+          type: 'string',
+          enum: ['workspace', 'global', 'all'],
+          description: 'Reflect over workspace vault (default), global vault, or both merged',
+        },
+        topic: { type: 'string', description: 'Topic, keyword, or module name to synthesize' },
+        file: { type: 'string', description: 'Repo-relative file path for graph + conflict analysis' },
+        symbol: { type: 'string', description: 'Optional symbol name filter' },
+        since: { type: 'string', description: 'Optional time window start (e.g. "7d", "30d", "2026-12-01")' },
+        until: { type: 'string', description: 'Optional time window end' },
+        maxTokens: { type: 'number', description: 'Token budget (default 900)' },
       },
     },
   },
@@ -314,6 +357,7 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
   if (
     name !== 'agymem_remember' &&
     name !== 'agymem_recall' &&
+    name !== 'agymem_reflect' &&
     name !== 'agymem_get' &&
     name !== 'agymem_forget' &&
     name !== 'agymem_vault_sync' &&
@@ -327,10 +371,33 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
     throw new Error('Global memory is disabled via AGYMEM_DISABLE_GLOBAL=1');
   }
 
-  const isReadOnlyGlobal = name === 'agymem_recall' || name === 'agymem_get' || name === 'agymem_status';
+  const isReadOnlyGlobal =
+    name === 'agymem_recall' ||
+    name === 'agymem_reflect' ||
+    name === 'agymem_get' ||
+    name === 'agymem_status';
   if (isReadOnlyGlobal && !fs.existsSync(globalPaths.dbPath)) {
     if (name === 'agymem_recall') {
       return JSON.stringify({ scope: 'global', initialized: false, items: [], totalTokens: 0 }, null, 2);
+    }
+    if (name === 'agymem_reflect') {
+      return JSON.stringify(
+        {
+          scope: 'global',
+          initialized: false,
+          topic: typeof args.topic === 'string' ? args.topic.trim() : '',
+          invariants: [],
+          decisions: [],
+          supersededHistory: [],
+          experiences: [],
+          recentFailures: [],
+          potentialConflicts: [],
+          blastRadius: null,
+          totalTokens: 0,
+        },
+        null,
+        2,
+      );
     }
     if (name === 'agymem_get') {
       return JSON.stringify({ scope: 'global', initialized: false, items: [] }, null, 2);
@@ -393,6 +460,8 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
         );
       }
       case 'agymem_recall': {
+        const budget = validateOptionalBudget(args.budget);
+        const mode = args.mode === 'full' ? 'full' : args.mode === 'compact' ? 'compact' : budget ? undefined : 'compact';
         const result = await recallHybrid(globalPaths.vaultDir, gDb, {
           query: typeof args.query === 'string' ? args.query : undefined,
           type: validateOptionalMemoryType(args.type),
@@ -400,7 +469,10 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
           file: typeof args.file === 'string' ? args.file : undefined,
           symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
           status: validateOptionalMemoryStatus(args.status),
-          mode: args.mode === 'full' ? 'full' : 'compact',
+          since: typeof args.since === 'string' ? args.since : undefined,
+          until: typeof args.until === 'string' ? args.until : undefined,
+          budget,
+          mode,
           branch: typeof args.branch === 'string' ? args.branch : undefined,
           limit: typeof args.limit === 'number' ? args.limit : undefined,
           maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
@@ -414,6 +486,17 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
           null,
           2,
         );
+      }
+      case 'agymem_reflect': {
+        const res = reflectMemory(globalPaths.vaultDir, gDb, {
+          topic: typeof args.topic === 'string' ? args.topic : undefined,
+          file: typeof args.file === 'string' ? args.file : undefined,
+          symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
+          since: typeof args.since === 'string' ? args.since : undefined,
+          until: typeof args.until === 'string' ? args.until : undefined,
+          maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
+        });
+        return JSON.stringify({ scope: 'global', ...res }, null, 2);
       }
       case 'agymem_get': {
         const ids = filterStringArray(args.ids) ?? [];
@@ -468,17 +551,75 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
 
   const isReadOnly =
     name === 'agymem_recall' ||
+    name === 'agymem_reflect' ||
     name === 'agymem_get' ||
     name === 'agymem_codegraph_query' ||
     name === 'agymem_status';
 
   if (isReadOnly && !fs.existsSync(dbPath)) {
+    if (name === 'agymem_reflect') {
+      if (args.scope === 'all') {
+        const gp = resolveGlobalStoragePaths();
+        if (gp && fs.existsSync(gp.dbPath)) {
+          const gDb = openDb(gp.dbPath);
+          try {
+            const gRes = reflectMemory(gp.vaultDir, gDb, {
+              topic: typeof args.topic === 'string' ? args.topic : undefined,
+              file: typeof args.file === 'string' ? args.file : undefined,
+              symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
+              since: typeof args.since === 'string' ? args.since : undefined,
+              until: typeof args.until === 'string' ? args.until : undefined,
+              maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
+            });
+            return JSON.stringify({ scope: 'all', ...gRes }, null, 2);
+          } finally {
+            gDb.close();
+          }
+        }
+        return JSON.stringify(
+          {
+            scope: 'all',
+            initialized: false,
+            topic: typeof args.topic === 'string' ? args.topic.trim() : '',
+            invariants: [],
+            decisions: [],
+            supersededHistory: [],
+            experiences: [],
+            recentFailures: [],
+            potentialConflicts: [],
+            blastRadius: null,
+            totalTokens: 0,
+          },
+          null,
+          2,
+        );
+      }
+      return JSON.stringify(
+        {
+          initialized: false,
+          workspace,
+          topic: typeof args.topic === 'string' ? args.topic.trim() : '',
+          invariants: [],
+          decisions: [],
+          supersededHistory: [],
+          experiences: [],
+          recentFailures: [],
+          potentialConflicts: [],
+          blastRadius: null,
+          totalTokens: 0,
+        },
+        null,
+        2,
+      );
+    }
     if (name === 'agymem_recall') {
       if (args.scope === 'all') {
         const gp = resolveGlobalStoragePaths();
         if (gp && fs.existsSync(gp.dbPath)) {
           const gDb = openDb(gp.dbPath);
           try {
+            const budget = validateOptionalBudget(args.budget);
+            const mode = args.mode === 'full' ? 'full' : args.mode === 'compact' ? 'compact' : budget ? undefined : 'compact';
             const gRes = await recallHybrid(gp.vaultDir, gDb, {
               query: typeof args.query === 'string' ? args.query : undefined,
               type: validateOptionalMemoryType(args.type),
@@ -486,7 +627,10 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
               file: typeof args.file === 'string' ? args.file : undefined,
               symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
               status: validateOptionalMemoryStatus(args.status),
-              mode: args.mode === 'full' ? 'full' : 'compact',
+              since: typeof args.since === 'string' ? args.since : undefined,
+              until: typeof args.until === 'string' ? args.until : undefined,
+              budget,
+              mode,
               branch: typeof args.branch === 'string' ? args.branch : undefined,
               limit: typeof args.limit === 'number' ? args.limit : undefined,
               maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
@@ -598,6 +742,9 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
         );
       }
       case 'agymem_recall': {
+        const budget = validateOptionalBudget(args.budget);
+        const mode: 'compact' | 'full' | undefined =
+          args.mode === 'full' ? 'full' : args.mode === 'compact' ? 'compact' : budget ? undefined : 'compact';
         const recallOpts = {
           query: typeof args.query === 'string' ? args.query : undefined,
           type: validateOptionalMemoryType(args.type),
@@ -605,7 +752,10 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
           file: typeof args.file === 'string' ? args.file : undefined,
           symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
           status: validateOptionalMemoryStatus(args.status),
-          mode: (args.mode === 'full' ? 'full' : 'compact') as 'compact' | 'full',
+          since: typeof args.since === 'string' ? args.since : undefined,
+          until: typeof args.until === 'string' ? args.until : undefined,
+          budget,
+          mode,
           branch: typeof args.branch === 'string' ? args.branch : undefined,
           limit: typeof args.limit === 'number' ? args.limit : undefined,
           maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
@@ -629,8 +779,8 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
             }
           }
           merged.sort((a, b) => b.score - a.score);
-          const limit = Math.max(1, Math.min(50, recallOpts.limit ?? 10));
-          const maxTokens = Math.max(100, recallOpts.maxTokens ?? 800);
+          const limit = Math.max(1, Math.min(50, recallOpts.limit ?? (budget === 'low' ? 5 : budget === 'high' ? 15 : 10)));
+          const maxTokens = Math.max(100, recallOpts.maxTokens ?? (budget === 'low' ? 400 : budget === 'high' ? 1800 : 800));
           const finalItems: Array<RecallResultItem & { scope: 'workspace' | 'global' }> = [];
           let totalTokens = 0;
           for (const item of merged) {
@@ -643,6 +793,40 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
           return JSON.stringify({ scope: 'all', items: finalItems, totalTokens }, null, 2);
         }
         return JSON.stringify(wsResult, null, 2);
+      }
+      case 'agymem_reflect': {
+        const reflectOpts = {
+          topic: typeof args.topic === 'string' ? args.topic : undefined,
+          file: typeof args.file === 'string' ? args.file : undefined,
+          symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
+          since: typeof args.since === 'string' ? args.since : undefined,
+          until: typeof args.until === 'string' ? args.until : undefined,
+          maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
+        };
+        const wsRes = reflectMemory(workspace, db, reflectOpts);
+        if (args.scope === 'all') {
+          const gp = resolveGlobalStoragePaths();
+          if (gp && fs.existsSync(gp.dbPath)) {
+            const gDb = openDb(gp.dbPath);
+            try {
+              const gRes = reflectMemory(gp.vaultDir, gDb, reflectOpts);
+              const merged = {
+                scope: 'all',
+                ...wsRes,
+                invariants: [...wsRes.invariants, ...gRes.invariants].slice(0, 12),
+                decisions: [...wsRes.decisions, ...gRes.decisions].slice(0, 10),
+                experiences: [...wsRes.experiences, ...gRes.experiences].slice(0, 10),
+                supersededHistory: [...wsRes.supersededHistory, ...gRes.supersededHistory].slice(0, 6),
+                totalTokens: wsRes.totalTokens + gRes.totalTokens,
+              };
+              return JSON.stringify(merged, null, 2);
+            } finally {
+              gDb.close();
+            }
+          }
+          return JSON.stringify({ scope: 'all', ...wsRes }, null, 2);
+        }
+        return JSON.stringify(wsRes, null, 2);
       }
       case 'agymem_get': {
         const ids = filterStringArray(args.ids) ?? [];

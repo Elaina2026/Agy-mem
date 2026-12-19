@@ -13,7 +13,7 @@
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-64748B?style=flat-square&labelColor=0F172A)](#quick-start)
 [![MIT License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
 
-[Quick Start](#quick-start) · [How It Works](#how-it-works) · [The 11 MCP Tools](#the-11-mcp-tools) · [CLI & Swarm Workers](#cli--swarm-workers) · [Security & Reliability](#security-privacy--reliability) · [FAQ](#faq) · [Development](#development)
+[Quick Start](#quick-start) · [How It Works](#how-it-works) · [The 12 MCP Tools](#the-12-mcp-tools) · [CLI & Swarm Workers](#cli--swarm-workers) · [Security & Reliability](#security-privacy--reliability) · [FAQ](#faq) · [Development](#development)
 
 </div>
 
@@ -31,7 +31,7 @@
 
 ### Local Clone & Plugin Install (Recommended)
 
-Builds `dist/`, installs runtime manifests and bundles (`plugin.json`, `package.json`, `README.md`, `assets/`, `rules/`, `skills/`, `dist/`) to `~/.gemini/config/plugins/agy-mem` (or `AGYMEM_INSTALL_DIR`), generates `mcp_config.json` & `hooks.json` with absolute entrypoints, and creates the `agy-mem.cmd` CLI shim next to `node.exe` on Windows (skipped when `AGYMEM_INSTALL_DIR` is set):
+Builds `dist/`, installs runtime manifests and bundles (`plugin.json`, `package.json`, `README.md`, `assets/`, `rules/`, `skills/`, `dist/`) to `~/.gemini/config/plugins/agy-mem` (or `AGYMEM_INSTALL_DIR`), generates `mcp_config.json` (with `"eager": true` for 7 core tools so agents invoke MCP directly instead of falling back to `cwd` shell commands) & `hooks.json` with absolute entrypoints, and creates the `agy-mem.cmd` CLI shim next to `node.exe` on Windows (skipped when `AGYMEM_INSTALL_DIR` is set):
 
 ```bash
 git clone https://github.com/Elaina2026/Agy-mem.git
@@ -49,7 +49,7 @@ agy-mem doctor
 ```
 
 > [!TIP]
-> **Activating in Desktop 2.0 / IDE:** Open **Customizations → Installed** in Antigravity, confirm `agy-mem` is enabled, and start a **new session** to load the `SessionStart` briefing hook and all 11 MCP tools.
+> **Activating in Desktop 2.0 / IDE:** Open **Customizations → Installed** in Antigravity, confirm `agy-mem` is enabled, and start a **new session** to load the `SessionStart` briefing hook and all 12 MCP tools.
 
 <details>
 <summary>More installation options (Custom install dir, direct clone, <code>agy</code> CLI, standalone MCP host, or Ask Antigravity)</summary>
@@ -132,19 +132,20 @@ Open `<your-workspace>/.agy-mem/vault` in **Obsidian** to browse, graph-visualiz
 | Component | Path | Role |
 | :--- | :--- | :--- |
 | **Plugin Manifest** | [`plugin.json`](plugin.json) | Antigravity plugin metadata & suggested prompts |
-| **Local Stdio MCP Server** | [`src/mcp/server.ts`](src/mcp/server.ts) | Sequential-queue JSON-RPC 2.0 stdio server exposing all 11 `agymem_*` tools |
+| **Local Stdio MCP Server** | [`src/mcp/server.ts`](src/mcp/server.ts) | Sequential-queue JSON-RPC 2.0 stdio server exposing all 12 `agymem_*` tools (7 eagerly loaded via [`mcp_config.json`](mcp_config.json)) |
 | **Lifecycle Hooks** | [`src/hooks/`](src/hooks/) | `SessionStart`, `PostToolUse`, `PreInvocation`, `Stop`, and locked detached `bg-index` worker |
 | **Core Engine** | [`src/core/`](src/core/) | `db`, `memory`, `vault`, `codegraph`, `embeddings`, `redact`, `paths` |
 | **CLI** | [`src/bin/cli.ts`](src/bin/cli.ts) | 11 project-first CLI subcommands for Swarm workers, diagnostics, hybrid search, indexing & Obsidian launch |
 | **Agent Rules & Skills** | [`rules/AGENTS.md`](rules/AGENTS.md) · [`skills/`](skills/) | Operational guidelines + `agy-mem`, `agy-mem-graph`, `agy-mem-handoff` skills |
 
-## The 11 MCP Tools
+## The 12 MCP Tools
 
 | Scenario | Preferred Tool | Notes |
 | :--- | :--- | :--- |
 | Boot or recover after compaction | **`agymem_boot`** | Token-budgeted briefing (`maxTokens` default `750`), manual checkpoint preservation, read-only access tracking |
 | Save invariant, decision, bug, or overview | **`agymem_remember`** | Workspace or `global` scope; duplicate detection (`warn` \| `update` with numeric/contraction/polarity conflict guards); `Object.hasOwn` type check; auto-embedding |
-| Search memories (step 1) | **`agymem_recall`** | Hybrid BM25 (`đ`/`Đ` + accent folding, 1-char token fallback) + trigram/embedding + CodeGraph + branch + decay; `scope`: `workspace` \| `global` \| `all`; `mode`: `compact` \| `full` |
+| Search memories (step 1) | **`agymem_recall`** | Hybrid BM25 (`đ`/`Đ` + accent folding, 1-char token fallback) + trigram/embedding + CodeGraph + branch + decay; `since`/`until` (`24h`, `7d`, `2026-12-01`), `budget`: `low` \| `mid` \| `high`, `scope`: `workspace` \| `global` \| `all`; `mode`: `compact` \| `full` |
+| Synthesize topic or file history (Hindsight-style) | **`agymem_reflect`** | One-call structured synthesis: pinned invariants, active decisions, superseded history, bug/lesson experiences, recent `cmd_error` failures, potential conflicts, and CodeGraph blast radius (`scope`: `workspace` \| `global` \| `all`) |
 | Expand full memory bodies (step 2) | **`agymem_get`** | Fetches full records by `ids` (`<= 25`, `workspace` or `global` scope) |
 | Save turn/milestone checkpoint | **`agymem_checkpoint`** | Lock-ordered SQLite + `01-Sessions/` append (secret-redacted) + flushes all pending session events |
 | Archive/resolve/supersede a note | **`agymem_forget`** | Atomic status update or vault-contained file deletion + `memory_embeddings` cleanup (`workspace` or `global`) |
@@ -155,7 +156,7 @@ Open `<your-workspace>/.agy-mem/vault` in **Obsidian** to browse, graph-visualiz
 | Check health & counts | **`agymem_status`** | Returns Vault, SQLite, CodeGraph, checkpoint, and pending event counts (returns `{ initialized: false }` without creating `.agy-mem/` when uninitialized) |
 
 > [!NOTE]
-> Read-only MCP tools (`agymem_recall`, `agymem_get`, `agymem_codegraph_query`, `agymem_status`) return `{ "initialized": false, ... }` cleanly when a workspace has no `.agy-mem/index.sqlite`, preventing typo paths from creating phantom `.agy-mem/` directories.
+> Read-only MCP tools (`agymem_recall`, `agymem_reflect`, `agymem_get`, `agymem_codegraph_query`, `agymem_status`) return `{ "initialized": false, ... }` cleanly when a workspace has no `.agy-mem/index.sqlite`, preventing typo paths from creating phantom `.agy-mem/` directories.
 
 <details>
 <summary>Example MCP tool payloads (JSON)</summary>
@@ -192,7 +193,8 @@ Antigravity does not mount MCP servers inside Swarm workers; use the `agy-mem` C
 | :--- | :--- |
 | **Boot briefing** | `agy-mem boot [workspace] [--goal "..."] [--file <path>] [--max-tokens N]` |
 | **Remember a note** | `agy-mem remember [workspace] --title "..." --type <type> --body "..." [--id <id>] [--importance N] [--tags a,b] [--files x,y] [--symbols s1,s2] [--links a,b] [--supersedes <id>] [--scope workspace\|global] [--dedupe warn\|update]` |
-| **Hybrid search** | `agy-mem search <query> [workspace] [--global\|--all] [--mode compact\|full] [--limit N]` |
+| **Hybrid search** | `agy-mem search <query> [workspace] [--global\|--all] [--mode compact\|full] [--budget low\|mid\|high] [--since 7d] [--until 2026-12-31] [--limit N]` |
+| **Reflect (synthesize)** | `agy-mem reflect [topic] [workspace] [--file <path>] [--symbol <name>] [--since 30d] [--until ...] [--global\|--all] [--max-tokens N]` |
 | **CodeGraph query** | `agy-mem query <target> [workspace] [--depth N]` |
 | **Index CodeGraph** | `agy-mem index [workspace] [--no-vault]` |
 | **Sync Obsidian vault** | `agy-mem sync [workspace] [--global]` |
@@ -252,7 +254,7 @@ When working inside multiple terminals or Swarm subagent workspaces, CLI command
 ```bash
 npm install               # Install TypeScript & @types/node (devDependencies only)
 npm run build             # Compile src/ + tests/ -> dist/
-npm test                  # Run full 54-test suite (tsc + node --test)
+npm test                  # Run full 55-test suite (tsc + node --test)
 npm run install-plugin    # Build & install to ~/.gemini/config/plugins/agy-mem
 ```
 

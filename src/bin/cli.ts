@@ -10,6 +10,7 @@ import {
   buildBootBriefing,
   consolidateMemory,
   recallHybrid,
+  reflectMemory,
   remember,
 } from '../core/memory.js';
 import {
@@ -30,7 +31,8 @@ function printHelp(): void {
 Usage:
   agy-mem boot [workspace] [--goal "..."] [--file <path>] [--max-tokens N]
   agy-mem remember [workspace] --title "..." --type <type> --body "..." [--id <id>] [--importance N] [--tags a,b] [--files x,y] [--symbols s1,s2] [--links a,b] [--supersedes <id>] [--scope workspace|global] [--dedupe warn|update]
-  agy-mem search <query> [workspace] [--global|--all] [--mode compact|full] [--limit N]
+  agy-mem search <query> [workspace] [--global|--all] [--mode compact|full] [--budget low|mid|high] [--since 7d] [--until 2026-12-31] [--limit N]
+  agy-mem reflect [topic] [workspace] [--file <path>] [--symbol <name>] [--since 30d] [--until ...] [--global|--all] [--max-tokens N]
   agy-mem query <target> [workspace] [--depth N]
   agy-mem index [workspace] [--no-vault]
   agy-mem sync [workspace] [--global]
@@ -144,11 +146,19 @@ async function cmdSearch(args: string[]): Promise<void> {
   const { flags, positionals } = parseFlags(args);
   const query = positionals[0];
   if (!query) {
-    console.error('Usage: agy-mem search <query> [workspace] [--global|--all] [--mode compact|full] [--limit N]');
+    console.error('Usage: agy-mem search <query> [workspace] [--global|--all] [--mode compact|full] [--budget low|mid|high] [--since 7d] [--until ...] [--limit N]');
     process.exit(1);
   }
-  const mode = flags.get('mode') === 'compact' ? 'compact' : 'full';
-  const limit = typeof flags.get('limit') === 'string' ? Number(flags.get('limit')) || 10 : 10;
+  const rawBudget = flags.get('budget');
+  const budget: 'low' | 'mid' | 'high' | undefined =
+    rawBudget === 'low' || rawBudget === 'mid' || rawBudget === 'high' ? rawBudget : undefined;
+  const rawMode = flags.get('mode');
+  const mode: 'compact' | 'full' | undefined =
+    rawMode === 'compact' ? 'compact' : rawMode === 'full' ? 'full' : budget ? undefined : 'full';
+  const limit = typeof flags.get('limit') === 'string' ? Number(flags.get('limit')) || undefined : budget ? undefined : 10;
+  const since = typeof flags.get('since') === 'string' ? (flags.get('since') as string) : undefined;
+  const until = typeof flags.get('until') === 'string' ? (flags.get('until') as string) : undefined;
+  const recallOpts = { query, maxTokens: budget ? undefined : 1000, limit, mode, budget, since, until };
 
   if (flags.get('global')) {
     const gp = resolveGlobalStoragePaths();
@@ -158,7 +168,7 @@ async function cmdSearch(args: string[]): Promise<void> {
     }
     const gDb = openDb(gp.dbPath);
     try {
-      const res = await recallHybrid(gp.vaultDir, gDb, { query, maxTokens: 1000, limit, mode });
+      const res = await recallHybrid(gp.vaultDir, gDb, recallOpts);
       console.log(JSON.stringify({ scope: 'global', ...res }, null, 2));
     } finally {
       gDb.close();
@@ -174,7 +184,7 @@ async function cmdSearch(args: string[]): Promise<void> {
       if (gp && fs.existsSync(gp.dbPath)) {
         const gDb = openDb(gp.dbPath);
         try {
-          const gRes = await recallHybrid(gp.vaultDir, gDb, { query, maxTokens: 1000, limit, mode });
+          const gRes = await recallHybrid(gp.vaultDir, gDb, recallOpts);
           console.log(
             JSON.stringify(
               {
@@ -199,7 +209,7 @@ async function cmdSearch(args: string[]): Promise<void> {
   }
   const db = openDb(dbPath);
   try {
-    const res = await recallHybrid(ws, db, { query, maxTokens: 1000, limit, mode });
+    const res = await recallHybrid(ws, db, recallOpts);
     if (flags.get('all')) {
       const gp = resolveGlobalStoragePaths();
       const merged: Array<(typeof res.items)[number] & { scope: 'workspace' | 'global' }> = res.items.map((i) => ({
@@ -209,17 +219,99 @@ async function cmdSearch(args: string[]): Promise<void> {
       if (gp && fs.existsSync(gp.dbPath)) {
         const gDb = openDb(gp.dbPath);
         try {
-          const gRes = await recallHybrid(gp.vaultDir, gDb, { query, maxTokens: 1000, limit, mode });
+          const gRes = await recallHybrid(gp.vaultDir, gDb, recallOpts);
           for (const gi of gRes.items) merged.push({ ...gi, scope: 'global' as const });
         } finally {
           gDb.close();
         }
       }
       merged.sort((a, b) => b.score - a.score);
-      console.log(JSON.stringify({ scope: 'all', items: merged.slice(0, limit), totalTokens: res.totalTokens }, null, 2));
+      const finalLimit = limit ?? (budget === 'low' ? 5 : budget === 'high' ? 15 : 10);
+      console.log(JSON.stringify({ scope: 'all', items: merged.slice(0, finalLimit), totalTokens: res.totalTokens }, null, 2));
       return;
     }
     console.log(JSON.stringify(res, null, 2));
+  } finally {
+    db.close();
+  }
+}
+
+function cmdReflect(args: string[]): void {
+  const { flags, positionals } = parseFlags(args);
+  const topic = positionals[0];
+  const file = typeof flags.get('file') === 'string' ? (flags.get('file') as string) : undefined;
+  const symbol = typeof flags.get('symbol') === 'string' ? (flags.get('symbol') as string) : undefined;
+  const since = typeof flags.get('since') === 'string' ? (flags.get('since') as string) : undefined;
+  const until = typeof flags.get('until') === 'string' ? (flags.get('until') as string) : undefined;
+  const maxTokens = typeof flags.get('max-tokens') === 'string' ? Number(flags.get('max-tokens')) || 900 : 900;
+  const opts = { topic, file, symbol, since, until, maxTokens };
+
+  if (flags.get('global')) {
+    const gp = resolveGlobalStoragePaths();
+    if (!gp || !fs.existsSync(gp.dbPath)) {
+      console.log(JSON.stringify({ initialized: false, scope: 'global', invariants: [], decisions: [], experiences: [] }, null, 2));
+      return;
+    }
+    const gDb = openDb(gp.dbPath);
+    try {
+      console.log(JSON.stringify({ scope: 'global', ...reflectMemory(gp.vaultDir, gDb, opts) }, null, 2));
+    } finally {
+      gDb.close();
+    }
+    return;
+  }
+
+  const ws = resolveCliWorkspace(positionals[1]);
+  const { dbPath } = resolveStoragePaths(ws);
+  if (!fs.existsSync(dbPath)) {
+    if (flags.get('all')) {
+      const gp = resolveGlobalStoragePaths();
+      if (gp && fs.existsSync(gp.dbPath)) {
+        const gDb = openDb(gp.dbPath);
+        try {
+          console.log(JSON.stringify({ scope: 'all', ...reflectMemory(gp.vaultDir, gDb, opts) }, null, 2));
+          return;
+        } finally {
+          gDb.close();
+        }
+      }
+    }
+    console.log(JSON.stringify({ initialized: false, workspace: ws, invariants: [], decisions: [], experiences: [] }, null, 2));
+    return;
+  }
+  const db = openDb(dbPath);
+  try {
+    const wsRes = reflectMemory(ws, db, opts);
+    if (flags.get('all')) {
+      const gp = resolveGlobalStoragePaths();
+      if (gp && fs.existsSync(gp.dbPath)) {
+        const gDb = openDb(gp.dbPath);
+        try {
+          const gRes = reflectMemory(gp.vaultDir, gDb, opts);
+          console.log(
+            JSON.stringify(
+              {
+                scope: 'all',
+                ...wsRes,
+                invariants: [...wsRes.invariants, ...gRes.invariants].slice(0, 12),
+                decisions: [...wsRes.decisions, ...gRes.decisions].slice(0, 10),
+                experiences: [...wsRes.experiences, ...gRes.experiences].slice(0, 10),
+                supersededHistory: [...wsRes.supersededHistory, ...gRes.supersededHistory].slice(0, 6),
+                totalTokens: wsRes.totalTokens + gRes.totalTokens,
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        } finally {
+          gDb.close();
+        }
+      }
+      console.log(JSON.stringify({ scope: 'all', ...wsRes }, null, 2));
+      return;
+    }
+    console.log(JSON.stringify(wsRes, null, 2));
   } finally {
     db.close();
   }
@@ -492,6 +584,9 @@ async function main(): Promise<void> {
       break;
     case 'search':
       await cmdSearch(rest);
+      break;
+    case 'reflect':
+      cmdReflect(rest);
       break;
     case 'query':
       cmdQuery(rest);
