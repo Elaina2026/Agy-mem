@@ -58,6 +58,13 @@ function validateOptionalBudget(raw: unknown): 'low' | 'mid' | 'high' | undefine
   return undefined;
 }
 
+function validateOptionalTagsMatch(raw: unknown): 'any' | 'all' | 'any_strict' | 'all_strict' | undefined {
+  if (raw === 'any' || raw === 'all' || raw === 'any_strict' || raw === 'all_strict') {
+    return raw;
+  }
+  return undefined;
+}
+
 function filterStringArray(val: unknown): string[] | undefined {
   if (!Array.isArray(val)) return undefined;
   return val.filter((x): x is string => typeof x === 'string');
@@ -152,6 +159,11 @@ const TOOLS = [
           enum: ['pin', 'session', 'decision', 'bug', 'architecture', 'task', 'lesson'],
         },
         tags: { type: 'array', items: { type: 'string' } },
+        tagsMatch: {
+          type: 'string',
+          enum: ['any', 'all', 'any_strict', 'all_strict'],
+          description: 'How to match tags: any_strict (default), all_strict, any (incl. untagged), all (incl. untagged)',
+        },
         file: { type: 'string', description: 'Boost memories linked to this file and its CodeGraph neighbors' },
         symbol: { type: 'string', description: 'Boost memories linked to this symbol' },
         status: { type: 'string', enum: ['active', 'superseded', 'resolved', 'archived'] },
@@ -501,6 +513,7 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
           query: typeof args.query === 'string' ? args.query : undefined,
           type: validateOptionalMemoryType(args.type),
           tags: filterStringArray(args.tags),
+          tagsMatch: validateOptionalTagsMatch(args.tagsMatch),
           file: typeof args.file === 'string' ? args.file : undefined,
           symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
           status: validateOptionalMemoryStatus(args.status),
@@ -804,6 +817,7 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
           query: typeof args.query === 'string' ? args.query : undefined,
           type: validateOptionalMemoryType(args.type),
           tags: filterStringArray(args.tags),
+          tagsMatch: validateOptionalTagsMatch(args.tagsMatch),
           file: typeof args.file === 'string' ? args.file : undefined,
           symbol: typeof args.symbol === 'string' ? args.symbol : undefined,
           status: validateOptionalMemoryStatus(args.status),

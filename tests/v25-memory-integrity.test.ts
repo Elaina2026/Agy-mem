@@ -1550,3 +1550,118 @@ test('Gradual learning (agymem_learn): evidence reinforcement, promotion, decay/
     cleanup(ws, pd);
   }
 });
+
+test('TEMPR upgrades: tagsMatch modes, [[wikilink]] spreading activation, and multi-signal RRF', async () => {
+  const { ws, pd, env } = mkWs('tempr');
+  const cliJs = path.join(distRoot, 'src', 'bin', 'cli.js');
+  const serverJs = path.join(distRoot, 'src', 'mcp', 'server.js');
+  try {
+    const { vaultDir, dbPath } = resolveStoragePaths(ws);
+    ensureVaultStructure(vaultDir);
+    const db = openDb(dbPath);
+    try {
+      // 1. tagsMatch modes
+      const tBoth = remember(ws, db, vaultDir, { title: 'Both tags', type: 'decision', body: 'Tagged note alpha beta', tags: ['alpha', 'beta'] });
+      const tAlpha = remember(ws, db, vaultDir, { title: 'Alpha only', type: 'decision', body: 'Tagged note alpha only', tags: ['alpha'] });
+      const tNone = remember(ws, db, vaultDir, { title: 'Untagged note', type: 'decision', body: 'Untagged note alpha beta', tags: [] });
+
+      const rAllStrict = recall(ws, db, { tags: ['alpha', 'beta'], tagsMatch: 'all_strict', trackAccess: false });
+      assert.deepEqual(rAllStrict.items.map((i) => i.id), [tBoth.id]);
+
+      const rAnyStrict = recall(ws, db, { tags: ['alpha'], tagsMatch: 'any_strict', trackAccess: false });
+      assert.ok(rAnyStrict.items.some((i) => i.id === tBoth.id));
+      assert.ok(rAnyStrict.items.some((i) => i.id === tAlpha.id));
+      assert.ok(!rAnyStrict.items.some((i) => i.id === tNone.id));
+
+      const rAny = recall(ws, db, { tags: ['alpha'], tagsMatch: 'any', trackAccess: false });
+      assert.ok(rAny.items.some((i) => i.id === tNone.id), 'tagsMatch=any must include untagged notes');
+
+      const rAll = recall(ws, db, { tags: ['alpha', 'beta'], tagsMatch: 'all', trackAccess: false });
+      assert.ok(rAll.items.some((i) => i.id === tBoth.id));
+      assert.ok(rAll.items.some((i) => i.id === tNone.id), 'tagsMatch=all must include untagged notes');
+      assert.ok(!rAll.items.some((i) => i.id === tAlpha.id));
+
+      // 2. [[wikilink]] spreading activation discovers linked note lacking query keyword
+      const targetNote = remember(ws, db, vaultDir, {
+        title: 'Retry Backoff Spec',
+        type: 'architecture',
+        body: 'Exponential jitter retry capped at 30 seconds.',
+      });
+      remember(ws, db, vaultDir, {
+        title: 'UniqueGatewaySeed99',
+        type: 'decision',
+        body: 'Gateway calls retry helper on 502 responses.',
+        links: [targetNote.id],
+      });
+      const spreadRes = recall(ws, db, { query: 'UniqueGatewaySeed99', trackAccess: false });
+      assert.ok(
+        spreadRes.items.some((i) => i.id === targetNote.id),
+        '[[wikilink]] spreading activation must surface linked note even without query keyword',
+      );
+
+      // 3. Multi-signal RRF ranks keyword + file match ahead of keyword-only match
+      const fileMatch = remember(ws, db, vaultDir, {
+        title: 'RRF Multi Signal',
+        type: 'decision',
+        body: 'CachePolicy governs eviction',
+        files: ['src/cache.ts'],
+      });
+      remember(ws, db, vaultDir, {
+        title: 'RRF Single Signal',
+        type: 'decision',
+        body: 'CachePolicy governs eviction',
+        files: ['src/other.ts'],
+      });
+      const rrfRes = recall(ws, db, { query: 'CachePolicy', file: 'src/cache.ts', trackAccess: false });
+      assert.equal(rrfRes.items[0]?.id, fileMatch.id);
+    } finally {
+      db.close();
+    }
+
+    // 4. MCP & CLI tagsMatch pass-through
+    const cliOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        ['--no-warnings', cliJs, 'search', 'Tagged note', ws, '--tags', 'alpha,beta', '--tags-match', 'all_strict'],
+        { env, encoding: 'utf8' },
+      ),
+    ) as { items: Array<{ title: string }> };
+    assert.deepEqual(cliOut.items.map((i) => i.title), ['Both tags']);
+
+    const mcpResps = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--no-warnings', serverJs], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...env, AGYMEM_DISABLE_GLOBAL: '1' },
+      });
+      const resps: Array<Record<string, unknown>> = [];
+      let buf = '';
+      child.stdout.on('data', (c) => {
+        buf += c.toString('utf8');
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        for (const l of lines) if (l.trim()) resps.push(JSON.parse(l));
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) reject(new Error(`MCP exited ${code}`));
+        else resolve(resps);
+      });
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'agymem_recall',
+            arguments: { workspace: ws, query: 'Tagged note', tags: ['alpha', 'beta'], tagsMatch: 'all_strict' },
+          },
+        }) + '\n',
+      );
+      child.stdin.end();
+    });
+    const mcpParsed = JSON.parse(((mcpResps.find((r) => r.id === 1)?.result as { content: Array<{ text: string }> }).content[0].text)) as { items: Array<{ title: string }> };
+    assert.deepEqual(mcpParsed.items.map((i) => i.title), ['Both tags']);
+  } finally {
+    cleanup(ws, pd);
+  }
+});

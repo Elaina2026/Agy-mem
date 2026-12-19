@@ -72,6 +72,7 @@ export interface RecallInput {
   query?: string;
   type?: MemoryType;
   tags?: string[];
+  tagsMatch?: 'any' | 'all' | 'any_strict' | 'all_strict';
   file?: string;
   symbol?: string;
   branch?: string;
@@ -582,9 +583,13 @@ function scoreRecallCandidates(
   const cleanFilterTags = Array.from(
     new Set((input.tags ?? []).map((t) => t.replace(/^#/, '').toLowerCase()).filter(Boolean)),
   );
+  const tagsMatch = input.tagsMatch ?? 'any_strict';
   if (cleanFilterTags.length > 0) {
     const tagPlaceholders = cleanFilterTags.map(() => '?').join(', ');
-    let tagSql = `SELECT id FROM memories WHERE status = ? AND EXISTS (SELECT 1 FROM json_each(tags_json) WHERE LOWER(value) IN (${tagPlaceholders}))`;
+    const includeUntagged = tagsMatch === 'any' || tagsMatch === 'all';
+    let tagSql = includeUntagged
+      ? `SELECT id FROM memories WHERE status = ? AND (tags_json = '[]' OR EXISTS (SELECT 1 FROM json_each(tags_json) WHERE LOWER(value) IN (${tagPlaceholders})))`
+      : `SELECT id FROM memories WHERE status = ? AND EXISTS (SELECT 1 FROM json_each(tags_json) WHERE LOWER(value) IN (${tagPlaceholders}))`;
     const tagParams: Array<string | number> = [status, ...cleanFilterTags];
     if (input.type) {
       tagSql += ' AND type = ?';
@@ -625,6 +630,45 @@ function scoreRecallCandidates(
     for (const r of embRows) candidateIds.add(r.id);
   }
 
+  // Spreading activation across [[wikilink]] edges from top seed matches
+  const spreadBoostMap = new Map<string, number>();
+  const seedIds = Array.from(candidateIds).slice(0, 8);
+  if (seedIds.length > 0 && (ftsQuery || normFile || input.symbol)) {
+    try {
+      const seedPh = seedIds.map(() => '?').join(', ');
+      const outLinks = db
+        .prepare(`SELECT target_id FROM edges WHERE relation = 'wikilink' AND source_id IN (${seedPh}) LIMIT 32`)
+        .all(...seedIds) as Array<{ target_id: string }>;
+      const targets = Array.from(new Set(outLinks.map((r) => r.target_id).filter(Boolean)));
+      if (targets.length > 0) {
+        const tgtPh = targets.map(() => '?').join(', ');
+        const targetMd = targets.map((t) => (t.endsWith('.md') ? t : `${t}.md`));
+        const matchedTargets = db
+          .prepare(
+            `SELECT id FROM memories WHERE status = ? AND (id IN (${tgtPh}) OR md_path IN (${tgtPh}) OR md_path IN (${tgtPh})) LIMIT 24`,
+          )
+          .all(status, ...targets, ...targets, ...targetMd) as Array<{ id: string }>;
+        for (const mt of matchedTargets) {
+          if (!ftsScores.has(mt.id)) {
+            spreadBoostMap.set(mt.id, 1.8);
+            candidateIds.add(mt.id);
+          }
+        }
+      }
+      const inLinks = db
+        .prepare(`SELECT DISTINCT source_id FROM edges WHERE relation = 'wikilink' AND target_id IN (${seedPh}) LIMIT 24`)
+        .all(...seedIds) as Array<{ source_id: string }>;
+      for (const il of inLinks) {
+        if (!ftsScores.has(il.source_id)) {
+          spreadBoostMap.set(il.source_id, Math.max(spreadBoostMap.get(il.source_id) ?? 0, 1.8));
+          candidateIds.add(il.source_id);
+        }
+      }
+    } catch {
+      // Non-fatal if edges query fails
+    }
+  }
+
   if (candidateIds.size === 0) {
     return { items: [], totalTokens: 0 };
   }
@@ -650,7 +694,18 @@ function scoreRecallCandidates(
   const activeBranch = input.branch ?? detectGitBranch(workspace);
   const mode = input.mode ?? preset?.mode ?? 'full';
 
-  const scored: Array<{ rec: MemoryRecord; score: number }> = [];
+  interface ScoredEntry {
+    rec: MemoryRecord;
+    fts: number;
+    sem: number;
+    cosSim: number;
+    graph: number;
+    recency: number;
+    base: number;
+    score: number;
+  }
+
+  const eligible: ScoredEntry[] = [];
   for (const row of allRows) {
     const rec = rowToRecord(row);
 
@@ -659,18 +714,34 @@ function scoreRecallCandidates(
 
     if (filterTags.size > 0) {
       const recTags = new Set(rec.tags.map((t) => t.toLowerCase()));
-      const hasAny = Array.from(filterTags).some((t) => recTags.has(t));
-      if (!hasAny) continue;
+      const requiredTags = Array.from(filterTags);
+      let tagOk = false;
+      switch (tagsMatch) {
+        case 'all_strict':
+          tagOk = requiredTags.every((t) => recTags.has(t));
+          break;
+        case 'any':
+          tagOk = recTags.size === 0 || requiredTags.some((t) => recTags.has(t));
+          break;
+        case 'all':
+          tagOk = recTags.size === 0 || requiredTags.every((t) => recTags.has(t));
+          break;
+        default:
+          tagOk = requiredTags.some((t) => recTags.has(t));
+          break;
+      }
+      if (!tagOk) continue;
     }
 
     const fts = ftsScores.get(rec.id) ?? 0;
+    const spreadBoost = spreadBoostMap.get(rec.id) ?? 0;
     const textCombined = `${rec.title} ${rec.body}`;
     const triSim = input.query ? trigramSimilarity(input.query, textCombined) : 0;
     const vec = embMap.get(rec.id);
     const cosSim =
       queryEmbedding && vec ? Math.max(0, cosineSimilarity(queryEmbedding, vec)) : 0;
 
-    if (ftsQuery && fts === 0 && !normFile && !input.symbol) {
+    if (ftsQuery && fts === 0 && spreadBoost === 0 && !normFile && !input.symbol) {
       const noAccentText = stripAccents(textCombined);
       const noAccentMatch =
         qNoAccent.length >= 2
@@ -703,20 +774,45 @@ function scoreRecallCandidates(
     const evidenceBoost =
       ((rec.confidence ?? 0.7) - 0.5) * 1.2 + Math.log1p(Math.max(0, (rec.evidence_count ?? 1) - 1)) * 0.8;
     const pinBoost = rec.type === 'pin' ? 10.0 : 0;
-    const score =
-      fts * 2.5 +
-      triSim * 2.0 +
-      cosSim * 6.0 +
-      graphBoost +
-      branchBoost +
-      rec.importance * 1.5 +
-      recency +
-      reinforcement +
-      evidenceBoost +
-      pinBoost;
+    const graph = graphBoost + spreadBoost;
+    const sem = cosSim > 0 ? cosSim : triSim;
+    const base = branchBoost + rec.importance * 1.5 + reinforcement + evidenceBoost + pinBoost;
 
-    scored.push({ rec, score });
+    eligible.push({
+      rec,
+      fts,
+      sem,
+      cosSim,
+      graph,
+      recency,
+      base,
+      score: 0,
+    });
   }
+
+  // Reciprocal Rank Fusion (RRF, k=60) across 4 channels: BM25, semantic/trigram, graph/wikilink, recency
+  const RRF_K = 60;
+  const rrfScores = new Map<string, number>();
+  const applyRrfChannel = (pick: (e: ScoredEntry) => number) => {
+    const active = eligible.filter((e) => pick(e) > 0).sort((a, b) => pick(b) - pick(a));
+    for (let rank = 0; rank < active.length; rank++) {
+      const id = active[rank].rec.id;
+      rrfScores.set(id, (rrfScores.get(id) ?? 0) + 180 / (RRF_K + rank + 1));
+    }
+  };
+  applyRrfChannel((e) => e.fts);
+  applyRrfChannel((e) => e.sem);
+  applyRrfChannel((e) => e.graph);
+  applyRrfChannel((e) => e.recency);
+
+  const scored: Array<{ rec: MemoryRecord; score: number }> = eligible.map((e) => {
+    const rrf = rrfScores.get(e.rec.id) ?? 0;
+    const tieBreaker = e.cosSim * 4.0 + Math.min(e.fts, 10) * 0.25 + e.graph;
+    return {
+      rec: e.rec,
+      score: rrf + tieBreaker + e.base,
+    };
+  });
 
   scored.sort((a, b) => b.score - a.score);
 

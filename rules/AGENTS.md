@@ -16,7 +16,7 @@ Agy-mem keeps your coding memory across week-long sessions using an Obsidian Mar
 
 - `agymem_boot`: `{ workspace, goal?, files?, maxTokens? }`
 - `agymem_remember`: `{ workspace, title, type, body, scope?, importance?, tags?, files?, symbols?, links?, supersedes?, dedupe? }`
-- `agymem_recall`: `{ workspace, query?, scope?, type?, tags?, file?, symbol?, status?, since?, until?, budget?, mode?, limit?, maxTokens? }`
+- `agymem_recall`: `{ workspace, query?, scope?, type?, tags?, tagsMatch?, file?, symbol?, status?, since?, until?, budget?, mode?, limit?, maxTokens? }`
 - `agymem_reflect`: `{ workspace, topic?, file?, symbol?, scope?, since?, until?, maxTokens? }`
 - `agymem_learn`: `{ workspace, observation, evidence, outcome?, mentalModel?, id?, scope?, files?, symbols?, tags? }`
 - `agymem_get`: `{ workspace, ids, scope? }`

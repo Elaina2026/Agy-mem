@@ -32,7 +32,7 @@ function printHelp(): void {
 Usage:
   agy-mem boot [workspace] [--goal "..."] [--file <path>] [--max-tokens N]
   agy-mem remember [workspace] --title "..." --type <type> --body "..." [--id <id>] [--importance N] [--tags a,b] [--files x,y] [--symbols s1,s2] [--links a,b] [--supersedes <id>] [--scope workspace|global] [--dedupe warn|update]
-  agy-mem search <query> [workspace] [--global|--all] [--mode compact|full] [--budget low|mid|high] [--since 7d] [--until 2026-12-31] [--limit N]
+  agy-mem search <query> [workspace] [--global|--all] [--mode compact|full] [--budget low|mid|high] [--tags a,b] [--tags-match any|all|any_strict|all_strict] [--since 7d] [--until 2026-12-31] [--limit N]
   agy-mem reflect [topic] [workspace] [--file <path>] [--symbol <name>] [--since 30d] [--until ...] [--global|--all] [--max-tokens N]
   agy-mem learn [workspace] --observation "..." --evidence "..." [--id <id>] [--outcome confirmed|contradicted] [--mental-model] [--files x,y] [--symbols s1,s2] [--tags a,b] [--global]
   agy-mem query <target> [workspace] [--depth N]
@@ -161,7 +161,17 @@ async function cmdSearch(args: string[]): Promise<void> {
   const limit = typeof flags.get('limit') === 'string' ? Number(flags.get('limit')) || undefined : budget ? undefined : 10;
   const since = typeof flags.get('since') === 'string' ? (flags.get('since') as string) : undefined;
   const until = typeof flags.get('until') === 'string' ? (flags.get('until') as string) : undefined;
-  const recallOpts = { query, maxTokens: budget ? undefined : 1000, limit, mode, budget, since, until };
+  const rawTags = flags.get('tags');
+  const tags =
+    typeof rawTags === 'string' && rawTags.trim()
+      ? rawTags.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+  const rawTagsMatch = flags.get('tags-match');
+  const tagsMatch: 'any' | 'all' | 'any_strict' | 'all_strict' | undefined =
+    rawTagsMatch === 'any' || rawTagsMatch === 'all' || rawTagsMatch === 'any_strict' || rawTagsMatch === 'all_strict'
+      ? rawTagsMatch
+      : undefined;
+  const recallOpts = { query, maxTokens: budget ? undefined : 1000, limit, mode, budget, since, until, tags, tagsMatch };
 
   if (flags.get('global')) {
     const gp = resolveGlobalStoragePaths();
