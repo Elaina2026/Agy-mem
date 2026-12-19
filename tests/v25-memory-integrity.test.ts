@@ -13,6 +13,7 @@ import {
   buildBootBriefing,
   consolidateMemory,
   forgetMemory,
+  learnObservation,
   parseTimeSpec,
   recall,
   reflectMemory,
@@ -1378,5 +1379,174 @@ test('Hindsight-inspired features & eager MCP manifests: since/until, budget, re
     assert.equal(instMcp.mcpServers['agy-mem'].tools.agymem_reflect.eager, true);
   } finally {
     cleanup(ws, pd, uninitWs, installDir);
+  }
+});
+
+test('Gradual learning (agymem_learn): evidence reinforcement, promotion, decay/archive, mental models, vault round-trip, auto-distillation', async () => {
+  const { ws, pd, env } = mkWs('learn');
+  const cliJs = path.join(distRoot, 'src', 'bin', 'cli.js');
+  const serverJs = path.join(distRoot, 'src', 'mcp', 'server.js');
+  const repoRoot = path.resolve(distRoot, '..');
+  try {
+    const { vaultDir, dbPath } = resolveStoragePaths(ws);
+    ensureVaultStructure(vaultDir);
+    const db = openDb(dbPath);
+    try {
+      // 1. Gradual learning progression: 1st (created) -> 2nd (reinforced, surfaces in boot) -> 3rd (promoted to P4)
+      const l1 = learnObservation(ws, db, vaultDir, {
+        observation: 'Always run npm.cmd instead of npm on Windows PowerShell',
+        evidence: 'npm failed with execution policy error',
+        files: ['package.json'],
+      });
+      assert.equal(l1.action, 'created');
+      assert.equal(l1.evidence_count, 1);
+      assert.equal(l1.confidence, 0.6);
+      assert.equal(l1.importance, 3);
+      assert.ok(!buildBootBriefing(ws, db, vaultDir).includes('## Learned Observations'), 'single unconfirmed observation stays tentative');
+
+      const l2 = learnObservation(ws, db, vaultDir, {
+        observation: 'Always run npm.cmd instead of npm on Windows PowerShell',
+        evidence: 'npm.cmd test succeeded cleanly',
+      });
+      assert.equal(l2.id, l1.id);
+      assert.equal(l2.action, 'reinforced');
+      assert.equal(l2.evidence_count, 2);
+      assert.equal(l2.confidence, 0.7);
+      const b2 = buildBootBriefing(ws, db, vaultDir);
+      assert.ok(b2.includes('## Learned Observations'));
+      assert.ok(b2.includes('conf 0.70, ×2'));
+
+      const l3 = learnObservation(ws, db, vaultDir, {
+        observation: 'Always run npm.cmd instead of npm on Windows PowerShell',
+        evidence: 'npm.cmd run build passed in CI check',
+      });
+      assert.equal(l3.id, l1.id);
+      assert.equal(l3.evidence_count, 3);
+      assert.equal(l3.confidence, 0.77);
+      assert.equal(l3.importance, 4);
+      assert.equal(l3.promoted, true);
+
+      // 2. Round-trip persistence of evidence_count & confidence through Obsidian Markdown vault
+      db.prepare('DELETE FROM memories WHERE id = ?').run(l1.id);
+      syncVaultToDb(vaultDir, db);
+      const synced = db
+        .prepare('SELECT evidence_count, confidence, importance FROM memories WHERE id = ?')
+        .get(l1.id) as { evidence_count: number; confidence: number; importance: number };
+      assert.equal(synced.evidence_count, 3);
+      assert.equal(synced.confidence, 0.77);
+      assert.equal(synced.importance, 4);
+
+      // 3. Contradiction decay -> archive when confidence <= 0.25
+      const bad1 = learnObservation(ws, db, vaultDir, {
+        observation: 'Skip typecheck before pushing releases',
+        evidence: 'Seemed faster once',
+      });
+      const bad2 = learnObservation(ws, db, vaultDir, {
+        id: bad1.id,
+        observation: 'Skip typecheck before pushing releases',
+        evidence: 'Broke production build',
+        outcome: 'contradicted',
+      });
+      assert.equal(bad2.action, 'weakened');
+      assert.equal(bad2.confidence, 0.3);
+      const bad3 = learnObservation(ws, db, vaultDir, {
+        id: bad1.id,
+        observation: 'Skip typecheck before pushing releases',
+        evidence: 'Broke build a second time',
+        outcome: 'contradicted',
+      });
+      assert.equal(bad3.action, 'archived');
+      assert.ok(bad3.confidence <= 0.25);
+
+      // 4. Living mental model
+      const mm = learnObservation(ws, db, vaultDir, {
+        observation: 'Storage layer enforces file lock before SQLite BEGIN IMMEDIATE',
+        evidence: 'Verified deadlock-free under concurrent writes',
+        mentalModel: true,
+        files: ['src/core/vault.ts'],
+      });
+      assert.equal(mm.type, 'architecture');
+      const mmRow = db.prepare('SELECT tags_json FROM memories WHERE id = ?').get(mm.id) as { tags_json: string };
+      assert.ok(mmRow.tags_json.includes('mental-model'));
+
+      // 5. Auto-distill recurring cmd_error failures during consolidateMemory()
+      const nowIso = new Date().toISOString();
+      db.prepare("INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES ('s1', 'cmd_error', NULL, 'tsc failed with TS2345 on line 42', 0, ?)").run(nowIso);
+      db.prepare("INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES ('s2', 'cmd_error', NULL, 'tsc failed with TS2345 on line 88', 0, ?)").run(nowIso);
+      const cons = consolidateMemory(ws, db, vaultDir, { days: 7 });
+      assert.ok(cons.learnedLessons >= 1, 'consolidateMemory must distill recurring cmd_error patterns');
+      const autoLessons = db
+        .prepare("SELECT title FROM memories WHERE type = 'lesson' AND tags_json LIKE '%\"auto-learned\"%'")
+        .all() as Array<{ title: string }>;
+      assert.ok(autoLessons.some((a) => a.title.toLowerCase().includes('tsc failed')));
+    } finally {
+      db.close();
+    }
+
+    // 6. MCP agymem_learn & CLI agy-mem learn & eager mcp_config check
+    const mcpResps = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--no-warnings', serverJs], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...env, AGYMEM_DISABLE_GLOBAL: '1' },
+      });
+      const resps: Array<Record<string, unknown>> = [];
+      let buf = '';
+      child.stdout.on('data', (c) => {
+        buf += c.toString('utf8');
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        for (const l of lines) if (l.trim()) resps.push(JSON.parse(l));
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) reject(new Error(`MCP exited ${code}`));
+        else resolve(resps);
+      });
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'agymem_learn',
+            arguments: {
+              workspace: ws,
+              observation: 'Prefer compact mode for initial recall',
+              evidence: 'Saved 60% tokens in MCP session',
+            },
+          },
+        }) + '\n',
+      );
+      child.stdin.end();
+    });
+    const mcpLearn = JSON.parse(((mcpResps.find((r) => r.id === 1)?.result as { content: Array<{ text: string }> }).content[0].text)) as { action: string; evidence_count: number };
+    assert.equal(mcpLearn.action, 'created');
+    assert.equal(mcpLearn.evidence_count, 1);
+
+    const cliLearn = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          '--no-warnings',
+          cliJs,
+          'learn',
+          ws,
+          '--observation',
+          'Prefer compact mode for initial recall',
+          '--evidence',
+          'Confirmed again in CLI swarm run',
+        ],
+        { env, encoding: 'utf8' },
+      ),
+    ) as { action: string; evidence_count: number };
+    assert.equal(cliLearn.action, 'reinforced');
+    assert.equal(cliLearn.evidence_count, 2);
+
+    const rootMcp = JSON.parse(fs.readFileSync(path.join(repoRoot, 'mcp_config.json'), 'utf8')) as {
+      mcpServers: { 'agy-mem': { tools: Record<string, { eager?: boolean }> } };
+    };
+    assert.equal(rootMcp.mcpServers['agy-mem'].tools.agymem_learn.eager, true);
+  } finally {
+    cleanup(ws, pd);
   }
 });

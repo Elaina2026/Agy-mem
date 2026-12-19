@@ -13,6 +13,7 @@ Agy-mem stores human-readable Markdown notes in `<workspace>/.agy-mem/vault/` (c
 - `agymem_remember`: Save a `pin`, `decision`, `bug`, `architecture`, `task`, `lesson`, or `session` note (`scope: "workspace"` or `"global"`, `dedupe: "warn"` or `"update"`).
 - `agymem_recall`: Hybrid search (FTS5 BM25 with `đ`/accent folding + trigram/embedding similarity + CodeGraph 1-hop proximity + branch + importance + recency/reinforcement). Supports `scope: "workspace" | "global" | "all"`, `mode: "compact" | "full"`, `budget: "low" | "mid" | "high"`, and temporal filters `since`/`until` (`"24h"`, `"7d"`, `"2026-12-01"`).
 - `agymem_reflect`: Hindsight-style topic/file synthesis in one call — pinned invariants, active decisions, superseded history, bug/lesson experiences, recent `cmd_error` failures, potential conflicts, and CodeGraph blast radius (`scope: "workspace" | "global" | "all"`).
+- `agymem_learn`: Gradual learning over time — record or reinforce evidence-backed observations & living mental models (`evidence_count`, `confidence`, auto-promotion at ×3 / ×5, contradiction decay & archival when `<= 0.25`).
 - `agymem_get`: Progressive Recall step 2 — fetch full memory bodies only for selected IDs from `agymem_recall` (`scope: "workspace"` or `"global"`).
 - `agymem_consolidate`: Summarize recent checkpoints additively into a weekly note and archive old session logs.
 - `agymem_forget`: Archive, resolve, or supersede outdated notes without losing history (`scope: "workspace"` or `"global"`).
@@ -26,4 +27,4 @@ Agy-mem stores human-readable Markdown notes in `<workspace>/.agy-mem/vault/` (c
 3. Use `type: "pin"` (`importance: 5`) for hard constraints, user preferences, and invariants that must never be forgotten.
 4. Use `type: "architecture"` with `tags: ["overview"]` (`importance: 5`) to maintain a concise `## Project Overview` that loads automatically at every `SessionStart`.
 5. Always pass `supersedes` when replacing an older decision so stale facts do not pollute recall (`dedupe: "update"` only overwrites high-similarity notes without conflicting numbers/polarity).
-6. For Swarm workers without MCP, use the CLI directly: `agy-mem boot`, `agy-mem remember`, `agy-mem search --since ... --budget ...`, `agy-mem reflect`, `agy-mem sync`, `agy-mem status`.
+6. For Swarm workers without MCP, use the CLI directly: `agy-mem boot`, `agy-mem remember`, `agy-mem search --since ... --budget ...`, `agy-mem reflect`, `agy-mem learn`, `agy-mem sync`, `agy-mem status`.

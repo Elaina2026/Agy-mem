@@ -35,6 +35,8 @@ export interface MemoryRecord {
   file_mtime_ms?: number;
   file_size?: number;
   access_count: number;
+  evidence_count?: number;
+  confidence?: number;
   created_at: string;
   updated_at: string;
   last_accessed_at: string;
@@ -170,6 +172,8 @@ export function serializeMemoryNote(mem: MemoryRecord): string {
     `supersedes: ${mem.supersedes ? yamlStr(mem.supersedes) : 'null'}`,
     `session_id: ${mem.session_id ? yamlStr(mem.session_id) : 'null'}`,
     `branch: ${mem.branch ? yamlStr(mem.branch) : 'null'}`,
+    `evidence_count: ${Math.max(1, Math.round(mem.evidence_count ?? 1))}`,
+    `confidence: ${Number(Math.max(0.1, Math.min(1, mem.confidence ?? 0.7)).toFixed(2))}`,
     `created_at: ${yamlStr(mem.created_at)}`,
     `updated_at: ${yamlStr(mem.updated_at)}`,
     '---',
@@ -413,7 +417,7 @@ function parseFrontmatter(content: string): { meta: Record<string, unknown>; bod
       meta[key] = null;
     } else if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
       meta[key] = parseInlineArray(rawVal);
-    } else if (/^-?\d+$/.test(rawVal)) {
+    } else if (/^-?\d+(?:\.\d+)?$/.test(rawVal)) {
       meta[key] = Number(rawVal);
     } else {
       meta[key] = parseScalar(rawVal);
@@ -527,6 +531,15 @@ export function parseMemoryNote(content: string, relPath: string): MemoryRecord 
   const sesStr = metaStr(meta.session_id);
   const brStr = metaStr(meta.branch);
 
+  const evidence_count =
+    typeof meta.evidence_count === 'number' && Number.isFinite(meta.evidence_count)
+      ? Math.max(1, Math.round(meta.evidence_count))
+      : 1;
+  const confidence =
+    typeof meta.confidence === 'number' && Number.isFinite(meta.confidence)
+      ? Number(Math.max(0.1, Math.min(1, meta.confidence)).toFixed(2))
+      : 0.7;
+
   return {
     id,
     title,
@@ -544,6 +557,8 @@ export function parseMemoryNote(content: string, relPath: string): MemoryRecord 
     md_path: normRel,
     content_hash: sha256(content),
     access_count: 0,
+    evidence_count,
+    confidence,
     created_at,
     updated_at,
     last_accessed_at: updated_at,
@@ -810,8 +825,8 @@ export function upsertMemoryInDb(db: DatabaseSync, mem: MemoryRecord): void {
       tags_json, files_json, symbols_json, links_json,
       supersedes, session_id, branch, md_path, content_hash,
       file_mtime_ms, file_size,
-      access_count, created_at, updated_at, last_accessed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      access_count, evidence_count, confidence, created_at, updated_at, last_accessed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       title = excluded.title,
       type = excluded.type,
@@ -829,6 +844,8 @@ export function upsertMemoryInDb(db: DatabaseSync, mem: MemoryRecord): void {
       content_hash = excluded.content_hash,
       file_mtime_ms = excluded.file_mtime_ms,
       file_size = excluded.file_size,
+      evidence_count = excluded.evidence_count,
+      confidence = excluded.confidence,
       updated_at = excluded.updated_at
   `).run(
     mem.id,
@@ -849,6 +866,8 @@ export function upsertMemoryInDb(db: DatabaseSync, mem: MemoryRecord): void {
     mem.file_mtime_ms ?? 0,
     mem.file_size ?? 0,
     mem.access_count,
+    Math.max(1, Math.round(mem.evidence_count ?? 1)),
+    Number(Math.max(0.1, Math.min(1, mem.confidence ?? 0.7)).toFixed(2)),
     mem.created_at,
     mem.updated_at,
     mem.last_accessed_at,

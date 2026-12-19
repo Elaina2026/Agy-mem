@@ -52,6 +52,8 @@ export interface RememberInput {
   session_id?: string;
   branch?: string | null;
   dedupe?: 'warn' | 'update';
+  evidence_count?: number;
+  confidence?: number;
 }
 
 export interface DuplicateCandidate {
@@ -177,6 +179,8 @@ export interface RecallResultItem {
   symbols: string[];
   body: string;
   updated_at: string;
+  evidence_count?: number;
+  confidence?: number;
 }
 
 export interface CheckpointInput {
@@ -228,6 +232,8 @@ interface RawMemoryRow {
   md_path: string;
   content_hash: string;
   access_count: number;
+  evidence_count?: number;
+  confidence?: number;
   created_at: string;
   updated_at: string;
   last_accessed_at: string;
@@ -251,6 +257,8 @@ function rowToRecord(row: RawMemoryRow): MemoryRecord {
     md_path: row.md_path,
     content_hash: row.content_hash,
     access_count: row.access_count,
+    evidence_count: row.evidence_count ?? 1,
+    confidence: row.confidence ?? 0.7,
     created_at: row.created_at,
     updated_at: row.updated_at,
     last_accessed_at: row.last_accessed_at,
@@ -336,6 +344,7 @@ export function remember(
     validateMemoryId(id);
   }
   let possibleDuplicates: DuplicateCandidate[] | undefined;
+  let matchedDupUpdate = false;
 
   if (!id && !input.supersedes) {
     const candidates = db
@@ -362,6 +371,7 @@ export function remember(
       if (input.dedupe === 'update') {
         if (matches[0].similarity >= 0.88) {
           id = matches[0].id;
+          matchedDupUpdate = true;
         } else {
           possibleDuplicates = matches.slice(0, 3);
         }
@@ -392,6 +402,21 @@ export function remember(
   );
   const branch = input.branch !== undefined ? input.branch : detectGitBranch(workspace);
 
+  const prevEv = existingRow?.evidence_count ?? 1;
+  const prevConf = existingRow?.confidence ?? 0.7;
+  const evidenceCount =
+    input.evidence_count !== undefined
+      ? Math.max(1, Math.round(input.evidence_count))
+      : matchedDupUpdate
+        ? prevEv + 1
+        : prevEv;
+  const confidence =
+    input.confidence !== undefined
+      ? Number(Math.max(0.1, Math.min(1, input.confidence)).toFixed(2))
+      : matchedDupUpdate
+        ? Number(Math.min(1, prevConf + (1 - prevConf) * 0.2).toFixed(2))
+        : prevConf;
+
   const record: MemoryRecord = {
     id,
     title: cleanTitle,
@@ -409,6 +434,8 @@ export function remember(
     md_path: existingRow?.md_path || '',
     content_hash: '',
     access_count: existingRow?.access_count ?? 0,
+    evidence_count: evidenceCount,
+    confidence,
     created_at: existingRow?.created_at ?? now,
     updated_at: now,
     last_accessed_at: now,
@@ -673,6 +700,8 @@ function scoreRecallCandidates(
     const halfLife = HALF_LIFE_DAYS[rec.type] ?? 30;
     const recency = Math.exp(-ageDays / halfLife) * 2.0;
     const reinforcement = Math.log1p(rec.access_count) * 0.6;
+    const evidenceBoost =
+      ((rec.confidence ?? 0.7) - 0.5) * 1.2 + Math.log1p(Math.max(0, (rec.evidence_count ?? 1) - 1)) * 0.8;
     const pinBoost = rec.type === 'pin' ? 10.0 : 0;
     const score =
       fts * 2.5 +
@@ -683,6 +712,7 @@ function scoreRecallCandidates(
       rec.importance * 1.5 +
       recency +
       reinforcement +
+      evidenceBoost +
       pinBoost;
 
     scored.push({ rec, score });
@@ -720,6 +750,8 @@ function scoreRecallCandidates(
       symbols: rec.symbols,
       body: outBody,
       updated_at: rec.updated_at,
+      evidence_count: rec.evidence_count ?? 1,
+      confidence: rec.confidence ?? 0.7,
     });
   }
 
@@ -1453,6 +1485,21 @@ export function buildBootBriefing(
     }
   }
 
+  const openLearned = db
+    .prepare(
+      "SELECT id, title, body, evidence_count, confidence FROM memories WHERE status = 'active' AND evidence_count >= 2 AND (type = 'lesson' OR (type = 'architecture' AND tags_json LIKE '%\"mental-model\"%')) ORDER BY confidence DESC, evidence_count DESC, updated_at DESC LIMIT 3",
+    )
+    .all() as Array<{ id: string; title: string; body: string; evidence_count: number; confidence: number }>;
+  if (openLearned.length > 0) {
+    lines.push('', '## Learned Observations');
+    for (const lo of openLearned) {
+      const firstLine = lo.body.split(/\r?\n###\s+Evidence Log/)[0].replace(/\s+/g, ' ').trim().slice(0, 140);
+      lines.push(
+        `- **[conf ${Number(lo.confidence).toFixed(2)}, ×${lo.evidence_count}]** **${sanitizePromptData(lo.title)}** (\`${lo.id}\`): ${sanitizePromptData(firstLine)}`,
+      );
+    }
+  }
+
   const tasks = db
     .prepare("SELECT id, title, importance FROM memories WHERE type = 'task' AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 5")
     .all() as Array<{ id: string; title: string; importance: number }>;
@@ -1508,6 +1555,213 @@ function getIsoWeekLabel(date = new Date()): string {
   return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
 
+export interface LearnInput {
+  id?: string;
+  observation: string;
+  evidence: string;
+  outcome?: 'confirmed' | 'contradicted';
+  mentalModel?: boolean;
+  files?: string[];
+  symbols?: string[];
+  tags?: string[];
+  session_id?: string;
+}
+
+export interface LearnResult {
+  action: 'created' | 'reinforced' | 'weakened' | 'archived';
+  promoted: boolean;
+  id: string;
+  type: MemoryType;
+  title: string;
+  importance: number;
+  evidence_count: number;
+  confidence: number;
+  md_path: string;
+  content_hash: string;
+}
+
+function appendEvidenceLog(existingBody: string, entryLine: string, fallbackSummary: string): string {
+  const marker = '\n### Evidence Log\n';
+  const idx = existingBody.indexOf('### Evidence Log');
+  let summary = fallbackSummary;
+  let lines: string[] = [];
+  if (idx >= 0) {
+    summary = existingBody.slice(0, idx).trim() || fallbackSummary;
+    lines = existingBody
+      .slice(idx + '### Evidence Log'.length)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('- '));
+  } else {
+    summary = existingBody.trim() || fallbackSummary;
+  }
+  lines.push(entryLine);
+  if (lines.length > 8) {
+    lines = lines.slice(-8);
+  }
+  return `${summary}${marker}${lines.join('\n')}`;
+}
+
+export function learnObservation(
+  workspace: string,
+  db: DatabaseSync,
+  vaultDir: string,
+  input: LearnInput,
+): LearnResult {
+  const cleanObs = redactSecrets(input.observation.trim()).text;
+  const cleanEv = redactSecrets(input.evidence.trim()).text.replace(/\s+/g, ' ').slice(0, 260);
+  if (!cleanObs) throw new Error('observation is required and must be a non-empty string');
+  if (!cleanEv) throw new Error('evidence is required and must be a non-empty string');
+
+  const outcome = input.outcome === 'contradicted' ? 'contradicted' : 'confirmed';
+  const targetType: MemoryType = input.mentalModel ? 'architecture' : 'lesson';
+  const today = new Date().toISOString().slice(0, 10);
+  const titleCandidate = cleanObs.replace(/\s+/g, ' ').slice(0, 90);
+  const evLine = `- [${today}] ${outcome === 'contradicted' ? 'Contradicted' : 'Evidence'}: ${cleanEv}`;
+
+  let existing: RawMemoryRow | undefined;
+  if (input.id && input.id.trim()) {
+    validateMemoryId(input.id.trim());
+    existing = db
+      .prepare('SELECT * FROM memories WHERE id = ?')
+      .get(input.id.trim()) as RawMemoryRow | undefined;
+  } else {
+    const candidates = db
+      .prepare("SELECT * FROM memories WHERE status = 'active' AND type = ? ORDER BY updated_at DESC LIMIT 100")
+      .all(targetType) as unknown as RawMemoryRow[];
+    let bestScore = 0;
+    for (const c of candidates) {
+      if (hasConflictingTokens(titleCandidate, c.title)) continue;
+      const sim = Math.max(
+        titleTokenJaccard(titleCandidate, c.title),
+        trigramSimilarity(titleCandidate, c.title),
+      );
+      if (sim >= 0.65 && sim > bestScore) {
+        bestScore = sim;
+        existing = c;
+      }
+    }
+  }
+
+  const baseTags = input.mentalModel ? ['mental-model'] : [];
+  if (existing) {
+    const prevRec = rowToRecord(existing);
+    const mergedFiles = Array.from(new Set([...prevRec.files, ...(input.files ?? [])]));
+    const mergedSymbols = Array.from(new Set([...prevRec.symbols, ...(input.symbols ?? [])]));
+    const mergedTags = Array.from(new Set([...prevRec.tags, ...baseTags, ...(input.tags ?? [])]));
+    const updatedBody = appendEvidenceLog(prevRec.body, evLine, cleanObs);
+    const prevCount = prevRec.evidence_count ?? 1;
+    const prevConf = prevRec.confidence ?? 0.7;
+
+    if (outcome === 'contradicted') {
+      const nextConf = Math.max(0.1, Number((prevConf - 0.3).toFixed(2)));
+      const saved = remember(workspace, db, vaultDir, {
+        id: prevRec.id,
+        title: prevRec.title,
+        type: prevRec.type,
+        body: updatedBody,
+        importance: prevRec.importance,
+        tags: mergedTags,
+        files: mergedFiles,
+        symbols: mergedSymbols,
+        session_id: input.session_id ?? prevRec.session_id ?? undefined,
+        evidence_count: prevCount,
+        confidence: nextConf,
+      });
+      if (nextConf <= 0.25) {
+        forgetMemory(workspace, db, vaultDir, { id: saved.id, status: 'archived' });
+        return {
+          action: 'archived',
+          promoted: false,
+          id: saved.id,
+          type: saved.type,
+          title: saved.title,
+          importance: saved.importance,
+          evidence_count: saved.evidence_count ?? prevCount,
+          confidence: nextConf,
+          md_path: saved.md_path,
+          content_hash: saved.content_hash,
+        };
+      }
+      return {
+        action: 'weakened',
+        promoted: false,
+        id: saved.id,
+        type: saved.type,
+        title: saved.title,
+        importance: saved.importance,
+        evidence_count: saved.evidence_count ?? prevCount,
+        confidence: nextConf,
+        md_path: saved.md_path,
+        content_hash: saved.content_hash,
+      };
+    }
+
+    const nextCount = prevCount + 1;
+    const nextConf = Math.min(1.0, Number((prevConf + (1 - prevConf) * 0.25).toFixed(2)));
+    const nextImportance =
+      nextCount >= 5 && nextConf >= 0.87
+        ? 5
+        : nextCount >= 3 && nextConf >= 0.75
+          ? Math.max(prevRec.importance, 4)
+          : prevRec.importance;
+
+    const saved = remember(workspace, db, vaultDir, {
+      id: prevRec.id,
+      title: prevRec.title,
+      type: prevRec.type,
+      body: updatedBody,
+      importance: nextImportance,
+      tags: mergedTags,
+      files: mergedFiles,
+      symbols: mergedSymbols,
+      session_id: input.session_id ?? prevRec.session_id ?? undefined,
+      evidence_count: nextCount,
+      confidence: nextConf,
+    });
+    return {
+      action: 'reinforced',
+      promoted: nextImportance > prevRec.importance,
+      id: saved.id,
+      type: saved.type,
+      title: saved.title,
+      importance: saved.importance,
+      evidence_count: nextCount,
+      confidence: nextConf,
+      md_path: saved.md_path,
+      content_hash: saved.content_hash,
+    };
+  }
+
+  const initConf = outcome === 'contradicted' ? 0.3 : 0.6;
+  const initImp = input.mentalModel ? 4 : 3;
+  const body = `${cleanObs}\n\n### Evidence Log\n${evLine}`;
+  const saved = remember(workspace, db, vaultDir, {
+    title: titleCandidate,
+    type: targetType,
+    body,
+    importance: initImp,
+    tags: Array.from(new Set([...baseTags, ...(input.tags ?? [])])),
+    files: input.files,
+    symbols: input.symbols,
+    session_id: input.session_id,
+    evidence_count: 1,
+    confidence: initConf,
+  });
+  return {
+    action: 'created',
+    promoted: false,
+    id: saved.id,
+    type: saved.type,
+    title: saved.title,
+    importance: saved.importance,
+    evidence_count: 1,
+    confidence: initConf,
+    md_path: saved.md_path,
+    content_hash: saved.content_hash,
+  };
+}
+
 export function consolidateMemory(
   workspace: string,
   db: DatabaseSync,
@@ -1518,6 +1772,7 @@ export function consolidateMemory(
   md_path: string;
   checkpointsIncluded: number;
   archivedSessions: number;
+  learnedLessons: number;
 } {
   const days = Math.max(1, options?.days ?? 7);
   const archiveDays = Math.max(1, options?.archiveOlderThanDays ?? 14);
@@ -1617,11 +1872,50 @@ export function consolidateMemory(
     }
   }
 
+  let learnedLessons = 0;
+  try {
+    const errRows = db
+      .prepare("SELECT summary FROM events WHERE event_type = 'cmd_error' AND created_at >= ? ORDER BY id DESC LIMIT 200")
+      .all(cutoffIso) as Array<{ summary: string }>;
+    const groups = new Map<string, { count: number; sample: string }>();
+    for (const r of errRows) {
+      const sig = r.summary
+        .toLowerCase()
+        .replace(/\b\d{4}-\d{2}-\d{2}t[\d:.z-]+\b/g, '')
+        .replace(/\d+/g, '#')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80);
+      if (!sig) continue;
+      const cur = groups.get(sig);
+      if (cur) {
+        cur.count++;
+      } else {
+        groups.set(sig, { count: 1, sample: r.summary.slice(0, 180) });
+      }
+    }
+    const recurring = Array.from(groups.entries())
+      .filter(([, g]) => g.count >= 2)
+      .sort((a, b) => b[1].count - a[1].count)
+      .slice(0, 3);
+    for (const [sig, g] of recurring) {
+      learnObservation(workspace, db, vaultDir, {
+        observation: `Recurring command failure: ${sig}`,
+        evidence: `Occurred ${g.count} times in last ${days} day(s): ${g.sample}`,
+        tags: ['auto-learned', 'cmd-error'],
+      });
+      learnedLessons++;
+    }
+  } catch {
+    // Non-fatal if events table absent
+  }
+
   rebuildHomeMoc(vaultDir, db);
   return {
     summaryId,
     md_path: saved.md_path,
     checkpointsIncluded: cps.length,
     archivedSessions,
+    learnedLessons,
   };
 }

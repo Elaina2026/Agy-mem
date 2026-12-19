@@ -66,7 +66,7 @@ function runMcpSession(
   });
 }
 
-test('MCP stdio server exposes all 12 agymem_* tools and executes end-to-end', async () => {
+test('MCP stdio server exposes all 13 agymem_* tools and executes end-to-end', async () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-mcp-test-'));
   fs.writeFileSync(path.join(ws, 'app.ts'), 'export function bootApp() { return 1; }\n', 'utf8');
 
@@ -136,6 +136,7 @@ test('MCP stdio server exposes all 12 agymem_* tools and executes end-to-end', a
       'agymem_remember',
       'agymem_recall',
       'agymem_reflect',
+      'agymem_learn',
       'agymem_get',
       'agymem_checkpoint',
       'agymem_forget',

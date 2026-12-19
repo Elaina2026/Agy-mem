@@ -9,6 +9,7 @@ import {
   consolidateMemory,
   forgetMemory,
   getMemoriesByIds,
+  learnObservation,
   recallHybrid,
   RecallResultItem,
   reflectMemory,
@@ -201,6 +202,39 @@ const TOOLS = [
     },
   },
   {
+    name: 'agymem_learn',
+    description:
+      'Gradually learn from experience (Hindsight-style): record an observation or living mental model with evidence. Repeated confirmations boost evidence_count & confidence (auto-promoting importance at ×3 / ×5); contradictions lower confidence and archive stale beliefs when <= 0.25.',
+    inputSchema: {
+      type: 'object',
+      required: ['observation', 'evidence'],
+      properties: {
+        workspace: { type: 'string' },
+        scope: {
+          type: 'string',
+          enum: ['workspace', 'global'],
+          description: 'Store learned observation in workspace (default) or global vault',
+        },
+        id: { type: 'string', description: 'Existing observation ID to reinforce or contradict (optional)' },
+        observation: { type: 'string', description: 'Concise belief, pattern, or convention being learned' },
+        evidence: { type: 'string', description: 'Concrete observation, fix outcome, or user correction supporting/contradicting it' },
+        outcome: {
+          type: 'string',
+          enum: ['confirmed', 'contradicted'],
+          description: 'confirmed (default) reinforces confidence; contradicted weakens and archives if <= 0.25',
+        },
+        mentalModel: {
+          type: 'boolean',
+          description: 'When true, stores as a living architecture mental model tagged "mental-model"',
+        },
+        files: { type: 'array', items: { type: 'string' } },
+        symbols: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' } },
+        session_id: { type: 'string' },
+      },
+    },
+  },
+  {
     name: 'agymem_get',
     description:
       'Fetch full memory bodies for specific memory IDs (second step of Progressive Recall after compact agymem_recall).',
@@ -356,6 +390,7 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
   if (scope !== 'global') return null;
   if (
     name !== 'agymem_remember' &&
+    name !== 'agymem_learn' &&
     name !== 'agymem_recall' &&
     name !== 'agymem_reflect' &&
     name !== 'agymem_get' &&
@@ -496,6 +531,26 @@ async function handleGlobalOnlyCall(name: string, args: Record<string, unknown>)
           until: typeof args.until === 'string' ? args.until : undefined,
           maxTokens: typeof args.maxTokens === 'number' ? args.maxTokens : undefined,
         });
+        return JSON.stringify({ scope: 'global', ...res }, null, 2);
+      }
+      case 'agymem_learn': {
+        const observation = requireNonEmptyText(args.observation, 'observation');
+        const evidence = requireNonEmptyText(args.evidence, 'evidence');
+        const res = learnObservation(globalPaths.vaultDir, gDb, globalPaths.vaultDir, {
+          id: typeof args.id === 'string' ? args.id : undefined,
+          observation,
+          evidence,
+          outcome: args.outcome === 'contradicted' ? 'contradicted' : 'confirmed',
+          mentalModel: Boolean(args.mentalModel),
+          files: filterStringArray(args.files),
+          symbols: filterStringArray(args.symbols),
+          tags: filterStringArray(args.tags),
+          session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
+        });
+        if (isExternalEmbedConfigured() && res.action !== 'archived') {
+          const emb = await embedText(`${res.title}\n${observation}`);
+          if (emb) upsertEmbedding(gDb, res.id, emb.model, emb.vector, res.content_hash);
+        }
         return JSON.stringify({ scope: 'global', ...res }, null, 2);
       }
       case 'agymem_get': {
@@ -827,6 +882,26 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
           return JSON.stringify({ scope: 'all', ...wsRes }, null, 2);
         }
         return JSON.stringify(wsRes, null, 2);
+      }
+      case 'agymem_learn': {
+        const observation = requireNonEmptyText(args.observation, 'observation');
+        const evidence = requireNonEmptyText(args.evidence, 'evidence');
+        const res = learnObservation(workspace, db, vaultDir, {
+          id: typeof args.id === 'string' ? args.id : undefined,
+          observation,
+          evidence,
+          outcome: args.outcome === 'contradicted' ? 'contradicted' : 'confirmed',
+          mentalModel: Boolean(args.mentalModel),
+          files: filterStringArray(args.files),
+          symbols: filterStringArray(args.symbols),
+          tags: filterStringArray(args.tags),
+          session_id: typeof args.session_id === 'string' ? args.session_id : undefined,
+        });
+        if (isExternalEmbedConfigured() && res.action !== 'archived') {
+          const emb = await embedText(`${res.title}\n${observation}`);
+          if (emb) upsertEmbedding(db, res.id, emb.model, emb.vector, res.content_hash);
+        }
+        return JSON.stringify({ scope: 'workspace', ...res }, null, 2);
       }
       case 'agymem_get': {
         const ids = filterStringArray(args.ids) ?? [];

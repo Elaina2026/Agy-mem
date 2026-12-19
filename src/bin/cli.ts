@@ -9,6 +9,7 @@ import { embedText, isExternalEmbedConfigured, reindexEmbeddings, upsertEmbeddin
 import {
   buildBootBriefing,
   consolidateMemory,
+  learnObservation,
   recallHybrid,
   reflectMemory,
   remember,
@@ -33,6 +34,7 @@ Usage:
   agy-mem remember [workspace] --title "..." --type <type> --body "..." [--id <id>] [--importance N] [--tags a,b] [--files x,y] [--symbols s1,s2] [--links a,b] [--supersedes <id>] [--scope workspace|global] [--dedupe warn|update]
   agy-mem search <query> [workspace] [--global|--all] [--mode compact|full] [--budget low|mid|high] [--since 7d] [--until 2026-12-31] [--limit N]
   agy-mem reflect [topic] [workspace] [--file <path>] [--symbol <name>] [--since 30d] [--until ...] [--global|--all] [--max-tokens N]
+  agy-mem learn [workspace] --observation "..." --evidence "..." [--id <id>] [--outcome confirmed|contradicted] [--mental-model] [--files x,y] [--symbols s1,s2] [--tags a,b] [--global]
   agy-mem query <target> [workspace] [--depth N]
   agy-mem index [workspace] [--no-vault]
   agy-mem sync [workspace] [--global]
@@ -60,7 +62,8 @@ function parseFlags(args: string[]): { flags: Map<string, string | boolean>; pos
           key === 'all' ||
           key === 'launch' ||
           key === 'no-vault' ||
-          key === 'force';
+          key === 'force' ||
+          key === 'mental-model';
         if (!isBoolFlag && next !== undefined && !next.startsWith('--')) {
           flags.set(key, next);
           i++;
@@ -408,6 +411,54 @@ async function cmdRemember(args: string[]): Promise<void> {
   }
 }
 
+function cmdLearn(args: string[]): void {
+  const { flags, positionals } = parseFlags(args);
+  const observation = typeof flags.get('observation') === 'string' ? (flags.get('observation') as string) : '';
+  const evidence = typeof flags.get('evidence') === 'string' ? (flags.get('evidence') as string) : '';
+  if (!observation || !evidence) {
+    console.error('Usage: agy-mem learn [workspace] --observation "..." --evidence "..." [--outcome confirmed|contradicted] [--mental-model] [--global]');
+    process.exit(1);
+  }
+  const splitCsv = (v: string | boolean | undefined): string[] | undefined =>
+    typeof v === 'string' && v.trim() ? v.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  const input = {
+    id: typeof flags.get('id') === 'string' ? (flags.get('id') as string) : undefined,
+    observation,
+    evidence,
+    outcome: (flags.get('outcome') === 'contradicted' ? 'contradicted' : 'confirmed') as 'confirmed' | 'contradicted',
+    mentalModel: Boolean(flags.get('mental-model')),
+    files: splitCsv(flags.get('files')),
+    symbols: splitCsv(flags.get('symbols')),
+    tags: splitCsv(flags.get('tags')),
+  };
+
+  if (flags.get('scope') === 'global' || flags.get('global')) {
+    const gp = resolveGlobalStoragePaths();
+    if (!gp) {
+      console.error('Global memory is disabled via AGYMEM_DISABLE_GLOBAL=1');
+      process.exit(1);
+    }
+    ensureVaultStructure(gp.vaultDir);
+    const gDb = openDb(gp.dbPath);
+    try {
+      console.log(JSON.stringify({ scope: 'global', ...learnObservation(gp.vaultDir, gDb, gp.vaultDir, input) }, null, 2));
+    } finally {
+      gDb.close();
+    }
+    return;
+  }
+
+  const ws = resolveCliWorkspace(positionals[0]);
+  const { vaultDir, dbPath } = resolveStoragePaths(ws);
+  ensureVaultStructure(vaultDir);
+  const db = openDb(dbPath);
+  try {
+    console.log(JSON.stringify({ scope: 'workspace', ...learnObservation(ws, db, vaultDir, input) }, null, 2));
+  } finally {
+    db.close();
+  }
+}
+
 function cmdQuery(args: string[]): void {
   const { flags, positionals } = parseFlags(args);
   const target = positionals[0];
@@ -587,6 +638,9 @@ async function main(): Promise<void> {
       break;
     case 'reflect':
       cmdReflect(rest);
+      break;
+    case 'learn':
+      cmdLearn(rest);
       break;
     case 'query':
       cmdQuery(rest);

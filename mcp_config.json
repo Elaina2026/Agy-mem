@@ -22,6 +22,9 @@
         "agymem_reflect": {
           "eager": true
         },
+        "agymem_learn": {
+          "eager": true
+        },
         "agymem_checkpoint": {
           "eager": true
         },

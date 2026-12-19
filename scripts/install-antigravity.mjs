@@ -54,6 +54,7 @@ const mcpConfig = {
         agymem_recall: { eager: true },
         agymem_get: { eager: true },
         agymem_reflect: { eager: true },
+        agymem_learn: { eager: true },
         agymem_checkpoint: { eager: true },
         agymem_codegraph_query: { eager: true },
       },

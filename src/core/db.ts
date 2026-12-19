@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 export function foldFtsText(text: string): string {
   return text.replace(/đ/g, 'd').replace(/Đ/g, 'D');
@@ -83,6 +83,8 @@ export function initSchema(db: DatabaseSync): void {
       file_mtime_ms INTEGER NOT NULL DEFAULT 0,
       file_size INTEGER NOT NULL DEFAULT 0,
       access_count INTEGER NOT NULL DEFAULT 0,
+      evidence_count INTEGER NOT NULL DEFAULT 1,
+      confidence REAL NOT NULL DEFAULT 0.7,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       last_accessed_at TEXT NOT NULL
@@ -195,6 +197,12 @@ export function initSchema(db: DatabaseSync): void {
   }
   if (!memColNames.has('branch')) {
     db.exec('ALTER TABLE memories ADD COLUMN branch TEXT');
+  }
+  if (!memColNames.has('evidence_count')) {
+    db.exec('ALTER TABLE memories ADD COLUMN evidence_count INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!memColNames.has('confidence')) {
+    db.exec('ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.7');
   }
 
   const cpCols = db.prepare('PRAGMA table_info(checkpoints)').all() as Array<{ name: string }>;
