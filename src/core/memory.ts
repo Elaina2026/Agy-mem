@@ -774,9 +774,16 @@ function scoreRecallCandidates(
     const evidenceBoost =
       ((rec.confidence ?? 0.7) - 0.5) * 1.2 + Math.log1p(Math.max(0, (rec.evidence_count ?? 1) - 1)) * 0.8;
     const pinBoost = rec.type === 'pin' ? 10.0 : 0;
+    // Mildly deprioritize auto-synced task/session logs on untyped recall so decisions/bugs/lessons lead
+    const typePenalty =
+      !input.type && rec.type === 'task'
+        ? -3.0
+        : !input.type && rec.type === 'session'
+          ? -1.5
+          : 0;
     const graph = graphBoost + spreadBoost;
     const sem = cosSim > 0 ? cosSim : triSim;
-    const base = branchBoost + rec.importance * 1.5 + reinforcement + evidenceBoost + pinBoost;
+    const base = branchBoost + rec.importance * 1.5 + reinforcement + evidenceBoost + pinBoost + typePenalty;
 
     eligible.push({
       rec,
@@ -1323,8 +1330,9 @@ function describeDir(dirPath: string): string {
   try {
     const readmePath = path.join(dirPath, 'README.md');
     if (fs.existsSync(readmePath)) {
-      const raw = fs.readFileSync(readmePath, 'utf8');
-      const lines = raw.split(/\r?\n/);
+      const raw = fs.readFileSync(readmePath, 'utf8').replace(/^\uFEFF/, '');
+      const stripped = raw.replace(/^---\r?\n(?:---(?:\r?\n|$)|[\s\S]*?\r?\n---(?:\r?\n|$))/, '');
+      const lines = stripped.split(/\r?\n/);
       let inCodeFence = false;
       let firstHeading = '';
       for (const line of lines) {
@@ -1333,7 +1341,7 @@ function describeDir(dirPath: string): string {
           inCodeFence = !inCodeFence;
           continue;
         }
-        if (inCodeFence || !trimmed) continue;
+        if (inCodeFence || !trimmed || /^-{3,}$/.test(trimmed)) continue;
         if (trimmed.startsWith('#')) {
           if (!firstHeading) firstHeading = trimmed.replace(/^#+\s*/, '').trim();
           continue;
@@ -1570,12 +1578,18 @@ export function buildBootBriefing(
   }
 
   const recentCps = db
-    .prepare('SELECT id, goal, created_at FROM checkpoints ORDER BY created_at DESC LIMIT 8')
+    .prepare('SELECT id, goal, created_at FROM checkpoints ORDER BY created_at DESC LIMIT 12')
     .all() as Array<{ id: string; goal: string; created_at: string }>;
+  const trivialGoalRe = /^(?:ok|okay|nice|done|yes|no|tiep|tiếp|tiếp đi|làm đi|làm lun đi|nâng lun đi|auto-captured turn|ừ|rồi|được)$/i;
   const otherCps = recentCps.filter((c) => c.id !== cp?.id && c.id !== manualCpId);
-  if (otherCps.length > 0) {
+  const meaningfulCps = otherCps.filter((c) => {
+    const g = c.goal.replace(/\s+/g, ' ').trim();
+    return g.length >= 12 && !trivialGoalRe.test(g);
+  });
+  const shownRecent = (meaningfulCps.length > 0 ? meaningfulCps : otherCps).slice(0, 3);
+  if (shownRecent.length > 0) {
     lines.push('', '## Recent Sessions');
-    for (const prev of otherCps.slice(0, 2)) {
+    for (const prev of shownRecent) {
       const dateOnly = prev.created_at.slice(0, 10);
       lines.push(`- ${dateOnly} ${sanitizePromptData(prev.goal.replace(/\s+/g, ' ').slice(0, 120))}`);
     }
@@ -1611,15 +1625,44 @@ export function buildBootBriefing(
   const contextual = recall(workspace, db, {
     query: options?.goal,
     file: options?.files?.[0],
-    limit: 6,
-    maxTokens: remaining,
+    limit: 12,
+    maxTokens: remaining + 400,
     trackAccess: false,
   });
 
   const alreadyPinned = new Set(pins.map((p) => p.id));
+  const seenExtra = new Set<string>();
   const extra = contextual.items.filter(
     (i) => !alreadyPinned.has(i.id) && !overviewIds.has(i.id) && i.type !== 'task' && i.type !== 'session',
   );
+  for (const item of extra) seenExtra.add(item.id);
+  // Ensure critical active decisions/bugs/lessons are surfaced at boot even without a matching query
+  if (extra.length < 4) {
+    const criticalRows = db
+      .prepare(
+        "SELECT * FROM memories WHERE status = 'active' AND type IN ('decision', 'bug', 'lesson', 'architecture') AND importance >= 4 ORDER BY importance DESC, updated_at DESC LIMIT 8",
+      )
+      .all() as unknown as RawMemoryRow[];
+    for (const row of criticalRows) {
+      if (alreadyPinned.has(row.id) || overviewIds.has(row.id) || seenExtra.has(row.id)) continue;
+      seenExtra.add(row.id);
+      extra.push({
+        id: row.id,
+        title: row.title,
+        type: row.type,
+        importance: row.importance,
+        status: row.status,
+        score: 0,
+        md_path: row.md_path,
+        tags: JSON.parse(row.tags_json || '[]'),
+        files: JSON.parse(row.files_json || '[]'),
+        symbols: JSON.parse(row.symbols_json || '[]'),
+        body: row.body,
+        updated_at: row.updated_at,
+      });
+      if (extra.length >= 5) break;
+    }
+  }
   if (extra.length > 0) {
     lines.push('', '## Relevant Context');
     for (const item of extra.slice(0, 5)) {

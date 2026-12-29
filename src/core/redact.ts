@@ -29,6 +29,10 @@ const REDACTION_RULES: Array<{ re: RegExp; replacer: string | ((...args: string[
     replacer: '<REDACTED>',
   },
   {
+    re: /\bptl[ca]_[A-Za-z0-9]{10,}\b/g,
+    replacer: '<REDACTED>',
+  },
+  {
     re: /\bAKIA[0-9A-Z]{16}\b/g,
     replacer: '<REDACTED>',
   },

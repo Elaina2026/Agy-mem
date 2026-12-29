@@ -22,6 +22,7 @@ function acquireAtomicLock(lockPath: string): string | null {
       return token;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') return null;
       if (code !== 'EEXIST') throw err;
       try {
         const stat = fs.statSync(lockPath);

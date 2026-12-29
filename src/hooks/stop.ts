@@ -116,11 +116,17 @@ function main(): void {
               : reason === 'ERROR'
                 ? '[auto] (error)'
                 : '[auto]';
+          const shortFiles = activeFiles.slice(0, 4).join(', ');
+          const fileSuffix = shortFiles ? ` (${shortFiles}${activeFiles.length > 4 ? ', ...' : ''})` : '';
+          const errHint =
+            cmdErrors.length > 0
+              ? ` Last error: ${redactSecrets(cmdErrors[cmdErrors.length - 1].summary).text.slice(0, 120)}`
+              : '';
 
           saveCheckpoint(workspace, db, vaultDir, {
             session_id: sessionId,
-            goal: collapsedGoal || 'Auto-captured turn',
-            current_state: `${autoPrefix} Edited ${fileEdits.length} file(s), ${cmdErrors.length} command error(s).`,
+            goal: collapsedGoal || (shortFiles ? `Edited ${shortFiles}` : 'Auto-captured turn'),
+            current_state: `${autoPrefix} Edited ${fileEdits.length} file(s)${fileSuffix}, ${cmdErrors.length} command error(s).${errHint}`,
             active_files: activeFiles,
             blockers: cmdErrors.map((e) => e.summary).slice(0, 3),
           });

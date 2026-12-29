@@ -622,8 +622,11 @@ export function acquireFileLock(lockPath: string, timeoutMs = 10_000): string | 
       return token;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'EEXIST') throw err;
-      tryBreakStaleLock(lockPath, 10_000);
+      const retryable = code === 'EEXIST' || code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+      if (!retryable) throw err;
+      if (code === 'EEXIST') {
+        tryBreakStaleLock(lockPath, 10_000);
+      }
       sleepSyncMs(10);
     }
   }

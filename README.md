@@ -271,7 +271,7 @@ Yes. Edit any `.md` file in `.agy-mem/vault/` in Obsidian (`agymem_vault_sync` o
 ```bash
 npm install               # Install TypeScript & @types/node (devDependencies only)
 npm run build             # Compile src/ + tests/ -> dist/
-npm test                  # Run full 57-test suite (tsc + node --test)
+npm test                  # Run full 58-test suite (tsc + node --test)
 npm run install-plugin    # Build & install to ~/.gemini/config/plugins/agy-mem
 agy plugin validate --strict .
 ```

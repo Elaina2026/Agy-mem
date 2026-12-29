@@ -1665,3 +1665,106 @@ test('TEMPR upgrades: tagsMatch modes, [[wikilink]] spreading activation, and mu
     cleanup(ws, pd);
   }
 });
+
+test('Cross-session host/deploy continuity: PreInvocation URL/topic/correction JIT, Stop file summary, YAML README map, task deprioritization, ptlc redaction', () => {
+  const { ws, pd, env } = mkWs('continuity-host');
+  const preInvJs = path.join(distRoot, 'src', 'hooks', 'pre-invocation.js');
+  try {
+    const { vaultDir, dbPath } = resolveStoragePaths(ws);
+    ensureVaultStructure(vaultDir);
+    fs.writeFileSync(
+      path.join(ws, 'README.md'),
+      '---\ntitle: Demo\n---\n\n# Demo App\n\nReal project description here.\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(ws, 'index.ts'), 'export const app = 1;\n', 'utf8');
+
+    const db = openDb(dbPath);
+    try {
+      indexWorkspaceCodeGraph(ws, db, { exportVaultNotes: false });
+      remember(ws, db, vaultDir, {
+        title: 'Production Hosting Target',
+        type: 'pin',
+        body: 'https://studymate.example.io.vn runs on Node host cp.examplehost.vn, NOT Cloudflare Worker.',
+        tags: ['host', 'deploy'],
+        importance: 5,
+      });
+      remember(ws, db, vaultDir, {
+        title: 'Auth Token Decision',
+        type: 'decision',
+        body: 'Use HMAC-SHA256 bearer tokens for deploy and API calls.',
+        importance: 4,
+      });
+      remember(ws, db, vaultDir, {
+        title: 'Tasks: deploy checklist',
+        type: 'task',
+        body: '- [x] deploy check step',
+        importance: 4,
+      });
+
+      // 1. Project Map must skip YAML frontmatter '---'
+      const briefing = buildBootBriefing(ws, db, vaultDir);
+      assert.ok(!briefing.includes('`(root)` — ---'), 'describeDir must skip YAML frontmatter delimiter');
+      assert.ok(briefing.includes('Real project description here.'));
+      assert.ok(briefing.includes('Auth Token Decision'), 'Important decision must appear in Relevant Context');
+
+      // 2. Untyped recall ranks decision above auto-task checklist; explicit type:'task' still returns task
+      const untyped = recall(ws, db, { query: 'deploy', trackAccess: false });
+      const decIdx = untyped.items.findIndex((i) => i.title === 'Auth Token Decision');
+      const taskIdx = untyped.items.findIndex((i) => i.title === 'Tasks: deploy checklist');
+      assert.ok(decIdx >= 0 && (taskIdx < 0 || decIdx < taskIdx), 'Decision must outrank task on untyped recall');
+      const taskOnly = recall(ws, db, { query: 'deploy', type: 'task', trackAccess: false });
+      assert.ok(taskOnly.items.some((i) => i.title === 'Tasks: deploy checklist'));
+
+      // 3. Pterodactyl token redaction
+      const ptlRed = redactSecrets('token ptlc_ABCDEF1234567890xyz and ptla_9876543210ABCDEF');
+      assert.ok(!ptlRed.text.includes('ABCDEF1234567890xyz'));
+      assert.ok(!ptlRed.text.includes('9876543210ABCDEF'));
+      assert.equal(ptlRed.redactedCount, 2);
+
+      // 4. Stop auto-checkpoint includes real filenames in current_state
+      db.prepare("INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES ('convStopCtx', 'file_edit', 'src/server.ts', 'edit_file: src/server.ts', 0, ?)").run(new Date().toISOString());
+    } finally {
+      db.close();
+    }
+
+    runHook(
+      stopJs,
+      { workspacePaths: [ws], conversationId: 'convStopCtx', terminationReason: 'NO_TOOL_CALL', lastUserInput: 'upload build' },
+      env,
+    );
+    const dbAfterStop = openDb(dbPath);
+    try {
+      const cp = dbAfterStop.prepare("SELECT current_state FROM checkpoints WHERE session_id = 'convStopCtx'").get() as { current_state: string };
+      assert.ok(cp.current_state.startsWith('[auto]'), 'must keep [auto] prefix');
+      assert.ok(cp.current_state.includes('src/server.ts'), 'auto-checkpoint state must include edited filename');
+    } finally {
+      dbAfterStop.close();
+    }
+
+    // 5. PreInvocation triggers on URL/domain & operational keyword even with zero code filenames
+    const preUrl = runHook(
+      preInvJs,
+      { workspacePaths: [ws], conversationId: 'convPreUrl', lastUserInput: 'bạn chưa upload lên https://studymate.example.io.vn/ đây à' },
+      env,
+    );
+    assert.match(preUrl, /Production Hosting Target/);
+
+    // 6. PreInvocation triggers correction reminder on Vietnamese "có phải ... đâu"
+    const preCorr = runHook(
+      preInvJs,
+      { workspacePaths: [ws], conversationId: 'convPreCorr', lastUserInput: 'nó là web chạy trên host có phải worker của cloudflare đâu' },
+      env,
+    );
+    assert.match(preCorr, /\[Agy-mem Reminder\]/);
+    // Deduped on repeat
+    const preCorr2 = runHook(
+      preInvJs,
+      { workspacePaths: [ws], conversationId: 'convPreCorr', lastUserInput: 'nó là web chạy trên host có phải worker của cloudflare đâu' },
+      env,
+    );
+    assert.equal(preCorr2, '{}');
+  } finally {
+    cleanup(ws, pd);
+  }
+});

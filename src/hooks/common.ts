@@ -11,6 +11,7 @@ export interface HookBasePayload {
 }
 
 const MAX_DEBUG_LOG_BYTES = 256 * 1024;
+const KEEP_DEBUG_LOG_BYTES = 128 * 1024;
 
 export function readStdinSync(): string {
   try {
@@ -35,7 +36,11 @@ export function appendHookDebugLog(
   try {
     const logPath = path.join(rootDir, 'hook-debug.jsonl');
     if (fs.existsSync(logPath) && fs.statSync(logPath).size > MAX_DEBUG_LOG_BYTES) {
-      fs.truncateSync(logPath, 0);
+      const buf = fs.readFileSync(logPath);
+      const start = Math.max(0, buf.length - KEEP_DEBUG_LOG_BYTES);
+      const nl = buf.indexOf(0x0a, start);
+      const tail = nl >= 0 && nl + 1 < buf.length ? buf.subarray(nl + 1) : buf.subarray(start);
+      fs.writeFileSync(logPath, tail);
     }
     fs.appendFileSync(logPath, JSON.stringify(entry) + '\n', 'utf8');
   } catch {
