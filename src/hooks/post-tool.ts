@@ -128,15 +128,6 @@ function main(): void {
       return;
     }
 
-    rememberLastWorkspace(workspace);
-    const paths = resolveStoragePaths(workspace);
-    rootDir = paths.rootDir;
-    const { vaultDir, dbPath } = paths;
-    if (!fs.existsSync(rootDir) || !fs.existsSync(dbPath)) {
-      process.stdout.write('{}');
-      return;
-    }
-
     let toolName = payload.toolCall.name;
     let args = payload.toolCall.args || {};
     if (toolName === 'call_mcp_tool' && typeof args.ToolName === 'string') {
@@ -146,13 +137,34 @@ function main(): void {
           ? (args.Arguments as Record<string, unknown>)
           : {};
     }
-    const sessionId = payload.conversationId || 'default';
-    const now = new Date().toISOString();
-    const isVerifyEdit = EDIT_TOOL_RE.test(toolName) && typeof args.verify === 'string' && args.verify.trim().length > 0;
+    const isCheckpointTool =
+      toolName === 'agymem_checkpoint' || toolName.endsWith('_agymem_checkpoint');
+    const isUpdateSteps =
+      toolName === 'update_steps' && Array.isArray(args.steps) && args.steps.length > 0;
+    const isEditTool = EDIT_TOOL_RE.test(toolName) && !READ_ONLY_RE.test(toolName);
+    const isVerifyEdit = isEditTool && typeof args.verify === 'string' && args.verify.trim().length > 0;
     const cmdErr =
-      (CMD_TOOL_RE.test(toolName) || isVerifyEdit) && !READ_ONLY_RE.test(toolName)
+      ((CMD_TOOL_RE.test(toolName) && !READ_ONLY_RE.test(toolName)) || isVerifyEdit)
         ? extractCommandErrorText(payload)
         : null;
+
+    // Fast no-op exit for read_file, update_focus, searches, and clean commands
+    if (!isCheckpointTool && !isUpdateSteps && !isEditTool && !cmdErr) {
+      process.stdout.write('{}');
+      return;
+    }
+
+    rememberLastWorkspace(workspace);
+    const paths = resolveStoragePaths(workspace);
+    rootDir = paths.rootDir;
+    const { vaultDir, dbPath } = paths;
+    if (!fs.existsSync(rootDir) || !fs.existsSync(dbPath)) {
+      process.stdout.write('{}');
+      return;
+    }
+
+    const sessionId = payload.conversationId || 'default';
+    const now = new Date().toISOString();
 
     appendHookDebugLog(rootDir, {
       ts: now,
@@ -164,11 +176,6 @@ function main(): void {
 
     const db = openDb(dbPath);
     try {
-      const isCheckpointTool =
-        toolName === 'agymem_checkpoint' ||
-        toolName.endsWith('_agymem_checkpoint') ||
-        (toolName === 'call_mcp_tool' && args.ToolName === 'agymem_checkpoint');
-
       if (isCheckpointTool && sessionId !== 'default') {
         let cpId = extractCheckpointId(payload);
         let cpCreatedAt = now;
@@ -235,7 +242,7 @@ function main(): void {
         if (cpId && cpDateStr !== dateStr) {
           reattributeSessionLogMarkdown(vaultDir, cpDateStr, cpId, sessionId);
         }
-      } else if (toolName === 'update_steps' && Array.isArray(args.steps) && args.steps.length > 0) {
+      } else if (isUpdateSteps) {
         const steps = args.steps as Array<{ title?: unknown; status?: unknown }>;
         const checklistMd = steps.map(formatStepLine).join('\n');
         const cleanConv = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'default';
@@ -272,7 +279,7 @@ function main(): void {
           forgetMemory(workspace, db, vaultDir, { id: taskId, status: 'resolved' });
         }
       } else {
-        if (EDIT_TOOL_RE.test(toolName) && !READ_ONLY_RE.test(toolName)) {
+        if (isEditTool) {
           const baseCwd =
             typeof args.cwd === 'string' && args.cwd.trim() && isInsideWorkspace(workspace, path.resolve(args.cwd.trim()))
               ? path.resolve(args.cwd.trim())

@@ -10,7 +10,9 @@ import {
   buildBootBriefing,
   consolidateMemory,
   learnObservation,
+  recallAllScopes,
   recallHybrid,
+  reflectAllScopes,
   reflectMemory,
   remember,
 } from '../core/memory.js';
@@ -193,28 +195,8 @@ async function cmdSearch(args: string[]): Promise<void> {
   const { dbPath } = resolveStoragePaths(ws);
   if (!fs.existsSync(dbPath)) {
     if (flags.get('all')) {
-      const gp = resolveGlobalStoragePaths();
-      if (gp && fs.existsSync(gp.dbPath)) {
-        const gDb = openDb(gp.dbPath);
-        try {
-          const gRes = await recallHybrid(gp.vaultDir, gDb, recallOpts);
-          console.log(
-            JSON.stringify(
-              {
-                scope: 'all',
-                items: gRes.items.map((i) => ({ ...i, scope: 'global' as const })),
-                totalTokens: gRes.totalTokens,
-              },
-              null,
-              2,
-            ),
-          );
-          return;
-        } finally {
-          gDb.close();
-        }
-      }
-      console.log(JSON.stringify({ scope: 'all', initialized: false, items: [], totalTokens: 0 }, null, 2));
+      const res = await recallAllScopes(ws, null, recallOpts);
+      console.log(JSON.stringify({ scope: 'all', ...res }, null, 2));
       return;
     }
     console.log(JSON.stringify({ initialized: false, workspace: ws, items: [], totalTokens: 0 }, null, 2));
@@ -222,27 +204,12 @@ async function cmdSearch(args: string[]): Promise<void> {
   }
   const db = openDb(dbPath);
   try {
-    const res = await recallHybrid(ws, db, recallOpts);
     if (flags.get('all')) {
-      const gp = resolveGlobalStoragePaths();
-      const merged: Array<(typeof res.items)[number] & { scope: 'workspace' | 'global' }> = res.items.map((i) => ({
-        ...i,
-        scope: 'workspace',
-      }));
-      if (gp && fs.existsSync(gp.dbPath)) {
-        const gDb = openDb(gp.dbPath);
-        try {
-          const gRes = await recallHybrid(gp.vaultDir, gDb, recallOpts);
-          for (const gi of gRes.items) merged.push({ ...gi, scope: 'global' as const });
-        } finally {
-          gDb.close();
-        }
-      }
-      merged.sort((a, b) => b.score - a.score);
-      const finalLimit = limit ?? (budget === 'low' ? 5 : budget === 'high' ? 15 : 10);
-      console.log(JSON.stringify({ scope: 'all', items: merged.slice(0, finalLimit), totalTokens: res.totalTokens }, null, 2));
+      const res = await recallAllScopes(ws, db, recallOpts);
+      console.log(JSON.stringify({ scope: 'all', ...res }, null, 2));
       return;
     }
+    const res = await recallHybrid(ws, db, recallOpts);
     console.log(JSON.stringify(res, null, 2));
   } finally {
     db.close();
@@ -278,52 +245,19 @@ function cmdReflect(args: string[]): void {
   const { dbPath } = resolveStoragePaths(ws);
   if (!fs.existsSync(dbPath)) {
     if (flags.get('all')) {
-      const gp = resolveGlobalStoragePaths();
-      if (gp && fs.existsSync(gp.dbPath)) {
-        const gDb = openDb(gp.dbPath);
-        try {
-          console.log(JSON.stringify({ scope: 'all', ...reflectMemory(gp.vaultDir, gDb, opts) }, null, 2));
-          return;
-        } finally {
-          gDb.close();
-        }
-      }
+      console.log(JSON.stringify({ scope: 'all', ...reflectAllScopes(ws, null, opts) }, null, 2));
+      return;
     }
     console.log(JSON.stringify({ initialized: false, workspace: ws, invariants: [], decisions: [], experiences: [] }, null, 2));
     return;
   }
   const db = openDb(dbPath);
   try {
-    const wsRes = reflectMemory(ws, db, opts);
     if (flags.get('all')) {
-      const gp = resolveGlobalStoragePaths();
-      if (gp && fs.existsSync(gp.dbPath)) {
-        const gDb = openDb(gp.dbPath);
-        try {
-          const gRes = reflectMemory(gp.vaultDir, gDb, opts);
-          console.log(
-            JSON.stringify(
-              {
-                scope: 'all',
-                ...wsRes,
-                invariants: [...wsRes.invariants, ...gRes.invariants].slice(0, 12),
-                decisions: [...wsRes.decisions, ...gRes.decisions].slice(0, 10),
-                experiences: [...wsRes.experiences, ...gRes.experiences].slice(0, 10),
-                supersededHistory: [...wsRes.supersededHistory, ...gRes.supersededHistory].slice(0, 6),
-                totalTokens: wsRes.totalTokens + gRes.totalTokens,
-              },
-              null,
-              2,
-            ),
-          );
-          return;
-        } finally {
-          gDb.close();
-        }
-      }
-      console.log(JSON.stringify({ scope: 'all', ...wsRes }, null, 2));
+      console.log(JSON.stringify({ scope: 'all', ...reflectAllScopes(ws, db, opts) }, null, 2));
       return;
     }
+    const wsRes = reflectMemory(ws, db, opts);
     console.log(JSON.stringify(wsRes, null, 2));
   } finally {
     db.close();

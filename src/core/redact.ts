@@ -41,21 +41,39 @@ const REDACTION_RULES: Array<{ re: RegExp; replacer: string | ((...args: string[
     replacer: '<REDACTED>',
   },
   {
+    re: /\b\d{8,11}:AA[A-Za-z0-9_-]{30,}\b/g,
+    replacer: '<REDACTED>',
+  },
+  {
+    re: /\b(?:hf|npm)_[A-Za-z0-9]{25,}\b/g,
+    replacer: '<REDACTED>',
+  },
+  {
+    re: /\bglpat-[A-Za-z0-9_-]{18,}\b/g,
+    replacer: '<REDACTED>',
+  },
+  {
     re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     replacer: '<REDACTED_JWT>',
   },
   {
-    re: /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/g,
+    re: /\bbearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi,
     replacer: 'Bearer <REDACTED>',
+  },
+  {
+    re: /\bbasic\s+[A-Za-z0-9+/]{12,}={0,2}\b/gi,
+    replacer: 'Basic <REDACTED>',
   },
   {
     re: /([a-z][a-z0-9+.-]*:\/\/[^:\s/]*:)[^@\s]+(@)/gi,
     replacer: '$1<REDACTED>$2',
   },
   {
-    re: /((?:[A-Za-z0-9_]*_)?(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|private_key)["']?\s*[:=]\s*)(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([^\s"'`,;]{6,}))/gi,
+    re: /((?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|api[-_]?key|apikey|access[-_]?token|auth[-_]?token|bot[-_]?token|private[-_]?key|token)["']?\s*[:=]\s*)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"'`,;]{4,}))/gi,
     replacer: (_m: string, p1: string, dq?: string, sq?: string, bare?: string) => {
       const val = dq ?? sq ?? bare ?? '';
+      const isPwd = /(?:password|passwd|pwd)["']?\s*[:=]\s*$/i.test(p1);
+      if (!isPwd && val.length < 6) return _m;
       if (
         val.startsWith('<REDACTED') ||
         /^(?:true|false|null|undefined)$/i.test(val) ||

@@ -143,16 +143,20 @@ export function upsertEmbedding(
 export function getEmbeddingsByIds(
   db: DatabaseSync,
   ids: string[],
+  model?: string | null,
 ): Map<string, number[]> {
   const out = new Map<string, number[]>();
   if (ids.length === 0) return out;
+  const activeModel = model !== undefined ? model : getActiveEmbedModel();
   const CHUNK = 400;
   for (let i = 0; i < ids.length; i += CHUNK) {
     const slice = ids.slice(i, i + CHUNK);
     const placeholders = slice.map(() => '?').join(', ');
-    const rows = db
-      .prepare(`SELECT id, vector_json FROM memory_embeddings WHERE id IN (${placeholders})`)
-      .all(...slice) as Array<{ id: string; vector_json: string }>;
+    const sql = activeModel
+      ? `SELECT id, vector_json FROM memory_embeddings WHERE model = ? AND id IN (${placeholders})`
+      : `SELECT id, vector_json FROM memory_embeddings WHERE id IN (${placeholders})`;
+    const params = activeModel ? [activeModel, ...slice] : slice;
+    const rows = db.prepare(sql).all(...params) as Array<{ id: string; vector_json: string }>;
     for (const r of rows) {
       try {
         const vec = JSON.parse(r.vector_json) as number[];

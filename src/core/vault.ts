@@ -80,6 +80,16 @@ const ALL_FOLDERS = [
   '07-Lessons',
 ];
 
+export function safeJsonArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 export function sha256(text: string): string {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
 }
@@ -267,6 +277,19 @@ export function prepareTempNote(vaultDir: string, mem: MemoryRecord): PreparedNo
     throw new Error(`Invalid memory id / path outside vault: ${mem.id}`);
   }
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  try {
+    const canonVault = fs.realpathSync.native(resolvedVault);
+    const canonParent = fs.realpathSync.native(path.dirname(absPath));
+    const relCheck = path.relative(
+      process.platform === 'win32' ? canonVault.toLowerCase() : canonVault,
+      process.platform === 'win32' ? canonParent.toLowerCase() : canonParent,
+    );
+    if (relCheck === '..' || relCheck.startsWith('..' + path.sep) || path.isAbsolute(relCheck)) {
+      throw new Error(`Invalid memory id / symlink escapes vault: ${mem.id}`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('escapes vault')) throw err;
+  }
   const content = serializeMemoryNote({ ...mem, md_path: relPath });
   const tmpPath = `${absPath}.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
   fs.writeFileSync(tmpPath, content, 'utf8');
@@ -367,12 +390,32 @@ function parseFrontmatter(content: string): { meta: Record<string, unknown>; bod
   const lines = yamlText.split(/\r?\n/);
   let currentListKey: string | null = null;
   let currentBlockKey: string | null = null;
+  let currentBlockFolded = false;
   let blockLines: string[] = [];
 
   const flushBlock = () => {
     if (currentBlockKey) {
-      meta[currentBlockKey] = blockLines.join('\n').trimEnd();
+      if (currentBlockFolded) {
+        const paragraphs: string[] = [];
+        let cur: string[] = [];
+        for (const bl of blockLines) {
+          if (bl.trim() === '') {
+            if (cur.length > 0) {
+              paragraphs.push(cur.join(' '));
+              cur = [];
+            }
+            paragraphs.push('');
+          } else {
+            cur.push(bl.trim());
+          }
+        }
+        if (cur.length > 0) paragraphs.push(cur.join(' '));
+        meta[currentBlockKey] = paragraphs.join('\n').trimEnd();
+      } else {
+        meta[currentBlockKey] = blockLines.join('\n').trimEnd();
+      }
       currentBlockKey = null;
+      currentBlockFolded = false;
       blockLines = [];
     }
   };
@@ -408,6 +451,7 @@ function parseFrontmatter(content: string): { meta: Record<string, unknown>; bod
     const rawVal = stripYamlInlineComment(kv[2]);
     if (rawVal === '|' || rawVal === '>') {
       currentBlockKey = key;
+      currentBlockFolded = rawVal === '>';
       blockLines = [];
       meta[key] = '';
     } else if (rawVal === '') {
@@ -448,10 +492,21 @@ function extractBodyWithoutGeneratedSection(
     break;
   }
   const rest = lines.slice(startIdx).join('\n');
-  const markerMatch = rest.match(/(?:^|\r?\n)##\s+Links & Context\b/);
+  const markerMatch = rest.match(/(?:^|\r?\n)##\s+Links & Context\b([^\r\n]*)/);
   if (markerMatch && markerMatch.index !== undefined) {
-    const cleanBody = rest.slice(0, markerMatch.index).trim();
-    return { titleFromHeading, cleanBody, hadGeneratedSection: true };
+    const afterStart = markerMatch.index + markerMatch[0].length;
+    const afterLines = rest
+      .slice(afterStart)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const isGeneratedFooter =
+      afterLines.length > 0 &&
+      afterLines.every((l) => /^-\s+(?:Tags|Files|Symbols|Links|Supersedes):/.test(l));
+    if (isGeneratedFooter) {
+      const cleanBody = rest.slice(0, markerMatch.index).trim();
+      return { titleFromHeading, cleanBody, hadGeneratedSection: true };
+    }
   }
   return { titleFromHeading, cleanBody: rest.trim(), hadGeneratedSection: false };
 }
@@ -690,7 +745,7 @@ export function reattributeSessionLogMarkdown(
     const escapedId = cpId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const blockRe = new RegExp(`(## Checkpoint \\\`${escapedId}\\\` \\([^)]+\\)\\r?\\n(?:- \\*\\*Session\\*\\*: \\\`default\\\`))`);
     if (!blockRe.test(raw)) return false;
-    const updated = raw.replace(blockRe, (m) => m.replace('`default`', `\`${sessionId}\``));
+    const updated = raw.replace(blockRe, (m) => m.replace('`default`', () => `\`${sessionId}\``));
     atomicWriteFileSync(absPath, updated);
     return true;
   };
@@ -957,64 +1012,99 @@ export function syncVaultToDb(vaultDir: string, db: DatabaseSync): VaultSyncResu
   let updated = 0;
   let unchanged = 0;
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    for (const relPath of files) {
-      const absPath = path.join(vaultDir, relPath);
-      let stat: fs.Stats;
-      try {
-        stat = fs.statSync(absPath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
-        throw err;
-      }
-      const mtimeMs = Math.trunc(stat.mtimeMs);
-      const size = stat.size;
-      const existing = byPath.get(relPath);
-      const needsCheckpointRestore = cpCount === 0 && relPath.startsWith('01-Sessions/');
+  interface StagedNote {
+    relPath: string;
+    mtimeMs: number;
+    size: number;
+    content: string;
+    hash: string;
+    existingId: string | null;
+    needsCpRestore: boolean;
+    parsed: MemoryRecord | null;
+  }
+  const toCommit: StagedNote[] = [];
+  const touchMetaOnly: Array<{ id: string; mtimeMs: number; size: number }> = [];
 
-      if (
-        !needsCheckpointRestore &&
-        existing &&
-        existing.file_mtime_ms > 0 &&
-        existing.file_mtime_ms === mtimeMs &&
-        existing.file_size === size
-      ) {
-        seenIds.add(existing.id);
-        unchanged++;
-        continue;
-      }
+  for (const relPath of files) {
+    const absPath = path.join(vaultDir, relPath);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(absPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw err;
+    }
+    const mtimeMs = Math.trunc(stat.mtimeMs);
+    const size = stat.size;
+    const existing = byPath.get(relPath);
+    const needsCpRestore = cpCount === 0 && relPath.startsWith('01-Sessions/');
 
-      let content: string;
-      try {
-        content = fs.readFileSync(absPath, 'utf8');
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
-        throw err;
-      }
-      if (relPath.startsWith('01-Sessions/')) {
-        restoreCheckpointsFromMarkdown(db, content);
-      }
-      const hash = sha256(content);
-      if (existing && existing.content_hash === hash) {
-        db.prepare('UPDATE memories SET file_mtime_ms = ?, file_size = ? WHERE id = ?').run(
-          mtimeMs,
-          size,
-          existing.id,
-        );
-        seenIds.add(existing.id);
-        unchanged++;
-        continue;
-      }
+    if (
+      !needsCpRestore &&
+      existing &&
+      existing.file_mtime_ms > 0 &&
+      existing.file_mtime_ms === mtimeMs &&
+      existing.file_size === size
+    ) {
+      seenIds.add(existing.id);
+      unchanged++;
+      continue;
+    }
 
-      const parsed = parseMemoryNote(content, relPath);
-      if (!parsed) continue;
+    let content: string;
+    try {
+      content = fs.readFileSync(absPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw err;
+    }
+    const hash = sha256(content);
+    if (!needsCpRestore && existing && existing.content_hash === hash) {
+      touchMetaOnly.push({ id: existing.id, mtimeMs, size });
+      seenIds.add(existing.id);
+      unchanged++;
+      continue;
+    }
+
+    const parsed = existing && existing.content_hash === hash ? null : parseMemoryNote(content, relPath);
+    if (parsed) {
       parsed.file_mtime_ms = mtimeMs;
       parsed.file_size = size;
       seenIds.add(parsed.id);
+    } else if (existing) {
+      seenIds.add(existing.id);
+    }
+    toCommit.push({
+      relPath,
+      mtimeMs,
+      size,
+      content,
+      hash,
+      existingId: existing?.id ?? null,
+      needsCpRestore,
+      parsed,
+    });
+  }
 
-      const idExists = db.prepare('SELECT 1 FROM memories WHERE id = ?').get(parsed.id);
-      upsertMemoryInDb(db, parsed);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const touchStmt = db.prepare('UPDATE memories SET file_mtime_ms = ?, file_size = ? WHERE id = ?');
+    for (const tm of touchMetaOnly) {
+      touchStmt.run(tm.mtimeMs, tm.size, tm.id);
+    }
+    for (const item of toCommit) {
+      if (item.needsCpRestore) {
+        restoreCheckpointsFromMarkdown(db, item.content);
+      }
+      if (!item.parsed) {
+        if (item.existingId) {
+          touchStmt.run(item.mtimeMs, item.size, item.existingId);
+          unchanged++;
+        }
+        continue;
+      }
+      const idExists = db.prepare('SELECT 1 FROM memories WHERE id = ?').get(item.parsed.id);
+      upsertMemoryInDb(db, item.parsed);
       if (idExists) updated++;
       else added++;
     }
@@ -1025,6 +1115,7 @@ export function syncVaultToDb(vaultDir: string, db: DatabaseSync): VaultSyncResu
         db.prepare('DELETE FROM memories WHERE id = ?').run(row.id);
         db.prepare('DELETE FROM memories_fts WHERE id = ?').run(row.id);
         db.prepare('DELETE FROM edges WHERE source_id = ?').run(row.id);
+        db.prepare("DELETE FROM edges WHERE target_id = ? AND relation IN ('wikilink', 'supersedes')").run(row.id);
         db.prepare('DELETE FROM memory_embeddings WHERE id = ?').run(row.id);
         removed++;
       }
@@ -1091,8 +1182,8 @@ export function rebuildHomeMoc(vaultDir: string, db: DatabaseSync): string {
   ];
 
   if (latestCp) {
-    const nextSteps = JSON.parse(latestCp.next_steps_json || '[]') as string[];
-    const blockers = JSON.parse(latestCp.blockers_json || '[]') as string[];
+    const nextSteps = safeJsonArray(latestCp.next_steps_json);
+    const blockers = safeJsonArray(latestCp.blockers_json);
     lines.push(`- **Goal**: ${latestCp.goal}`);
     lines.push(`- **State**: ${latestCp.current_state}`);
     lines.push(`- **Saved**: ${latestCp.created_at}`);

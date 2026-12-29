@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { openDb } from '../core/db.js';
 import { sanitizePromptData } from '../core/memory.js';
-import { normalizeRelPath, resolveStoragePaths } from '../core/paths.js';
-import { sha256 } from '../core/vault.js';
+import { normalizeRelPath, resolveGlobalStoragePaths, resolveStoragePaths } from '../core/paths.js';
+import { safeJsonArray, sha256 } from '../core/vault.js';
 import {
   appendHookDebugLog,
   HookBasePayload,
@@ -12,22 +12,31 @@ import {
 } from './common.js';
 
 const FILE_HINT_RE = /[\w./\\-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cs|cpp|c|md)\b/gi;
-const URL_HOST_RE = /\b(?:https?:\/\/)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?::\d+)?(?:\/[^\s)]*)?/gi;
+const KNOWN_TLDS = '(?:com|net|org|io|dev|app|vn|ai|co|me|cloud|xyz|info|biz|edu|gov|local|site|tech|online|store|shop|gg|tv|cc|sh|page|workers|pages|uk|de|fr|jp|kr|sg|au|ca|us)';
+const URL_WITH_SCHEME_RE = /\bhttps?:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?::\d+)?(?:\/[^\s)]*)?/gi;
+const BARE_DOMAIN_RE = new RegExp(
+  `\\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.${KNOWN_TLDS})(?::\\d+)?(?:\\/[^\\s)]*)?\\b`,
+  'gi',
+);
 const IGNORED_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', 'node.js', 'package.json', 'tsconfig.json', 'wrangler.jsonc']);
-const FILE_EXT_HOST_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cs|cpp|c|h|md|json|jsonc|yaml|yml|toml|sql|css|html|ps1|sh|mjs|cmd|exe|png|jpg|jpeg|webp|gif|svg|pdf|db|sqlite|lock)$/i;
-const TOPIC_KEYWORD_RE = /\b(?:upload|host|hosting|deploy|deployment|vps|ssh|sftp|scp|ftp|docker|worker|cloudflare|pterodactyl|panel|domain|ssl|nginx|caddy|tunnel|database|sqlite|d1|auth|login|token|cors|backup|migrate|production|prod|live|origin)\b/gi;
+const FILE_EXT_HOST_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cs|cpp|c|h|md|json|jsonc|yaml|yml|toml|sql|css|html|ps1|sh|cmd|exe|png|jpg|jpeg|webp|gif|svg|pdf|db|sqlite|lock)$/i;
+const TOPIC_KEYWORD_RE = /\b(?:upload|host|hosting|deploy|deployment|vps|ssh|sftp|scp|ftp|docker|worker|cloudflare|pterodactyl|panel|domain|ssl|nginx|caddy|tunnel|database|sqlite|d1|auth|login|token|cors|backup|migrate|production|prod|live|origin)\b|(?:máy chủ|triển khai|tải lên|tên miền|cơ sở dữ liệu|sao lưu|đăng nhập)/gi;
 const CORRECTION_CUE_RE = /(?:không phải|ko phải|chứ không phải|đâu phải|có phải\s+[^.!?\n]{1,60}\s+đâu|sai rồi|nhầm rồi|lộn rồi|bị sai|làm sai|đừng dùng|thay vì|wrong (?:host|server|deploy|approach|file|target)|instead of|don't use|do not use|not (?:a |on )?(?:cloudflare|worker|vercel|netlify))/i;
 
 function extractUrlHosts(text: string): string[] {
   const out = new Set<string>();
-  URL_HOST_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = URL_HOST_RE.exec(text)) !== null) {
-    const host = m[1].toLowerCase();
-    if (!host || IGNORED_HOSTS.has(host) || FILE_EXT_HOST_RE.test(host)) continue;
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) continue;
-    out.add(host);
-  }
+  const scan = (re: RegExp) => {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const host = m[1].toLowerCase();
+      if (!host || IGNORED_HOSTS.has(host) || FILE_EXT_HOST_RE.test(host)) continue;
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) continue;
+      out.add(host);
+    }
+  };
+  scan(URL_WITH_SCHEME_RE);
+  scan(BARE_DOMAIN_RE);
   return Array.from(out);
 }
 
@@ -61,7 +70,7 @@ function main(): void {
     }
 
     const convId = payload.conversationId || 'default';
-    const userInput = typeof payload.lastUserInput === 'string' ? payload.lastUserInput : '';
+    const userInput = typeof payload.lastUserInput === 'string' ? payload.lastUserInput.normalize('NFC') : '';
     const fileHints = new Set<string>();
     const urlHosts = userInput ? extractUrlHosts(userInput) : [];
     const topicKeywords = userInput ? extractTopicKeywords(userInput) : [];
@@ -120,7 +129,7 @@ function main(): void {
       const matched: typeof candidates = [];
 
       for (const c of candidates) {
-        const files = JSON.parse(c.files_json || '[]') as string[];
+        const files = safeJsonArray(c.files_json);
         let hits = false;
 
         // 1. File path match (original strict importance >= 4 rule)
@@ -141,18 +150,58 @@ function main(): void {
 
         // 2. Domain/URL or operational keyword match (catches deploy/host/upload across sessions)
         if (!hits && (urlHosts.length > 0 || topicKeywords.length > 0)) {
-          const hay = `${c.title}\n${c.body}\n${c.tags_json}`.toLowerCase();
+          const hay = `${c.title}\n${c.body}\n${c.tags_json}`.normalize('NFC').toLowerCase();
           if (urlHosts.some((h) => hay.includes(h))) {
             hits = true;
-          } else if (topicKeywords.length > 0 && (c.type === 'pin' || c.type === 'decision' || c.type === 'lesson')) {
-            // Require keyword as whole word (or matching tag) to prevent noisy false positives
-            hits = topicKeywords.some((kw) => new RegExp(`\\b${kw}\\b`, 'i').test(hay));
+          } else if (
+            topicKeywords.length > 0 &&
+            (c.type === 'pin' || c.type === 'decision' || c.type === 'lesson' || (c.type === 'bug' && c.importance >= 4))
+          ) {
+            hits = topicKeywords.some((kw) => {
+              const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              return /[a-z0-9]/i.test(kw[0])
+                ? new RegExp(`\\b${escaped}\\b`, 'i').test(hay)
+                : hay.includes(kw);
+            });
           }
         }
 
         if (hits) {
           matched.push(c);
           if (matched.length >= 3) break;
+        }
+      }
+
+      // Check global pins when URL/topic keywords exist and slots remain
+      if (matched.length < 3 && (urlHosts.length > 0 || topicKeywords.length > 0)) {
+        const gp = resolveGlobalStoragePaths();
+        if (gp && fs.existsSync(gp.dbPath)) {
+          try {
+            const gDb = openDb(gp.dbPath);
+            try {
+              const gPins = gDb
+                .prepare("SELECT id, type, title, body, files_json, tags_json, importance FROM memories WHERE status = 'active' AND type = 'pin' ORDER BY importance DESC, updated_at DESC LIMIT 20")
+                .all() as typeof candidates;
+              const warnedRows = db
+                .prepare('SELECT memory_id FROM jit_warned WHERE conversation_id = ?')
+                .all(convId) as Array<{ memory_id: string }>;
+              const warnedSet = new Set(warnedRows.map((r) => r.memory_id));
+              for (const gc of gPins) {
+                if (matched.length >= 3 || warnedSet.has(gc.id)) continue;
+                const hay = `${gc.title}\n${gc.body}\n${gc.tags_json}`.normalize('NFC').toLowerCase();
+                const urlHit = urlHosts.some((h) => hay.includes(h));
+                const kwHit = topicKeywords.some((kw) => {
+                  const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                  return /[a-z0-9]/i.test(kw[0]) ? new RegExp(`\\b${escaped}\\b`, 'i').test(hay) : hay.includes(kw);
+                });
+                if (urlHit || kwHit) matched.push(gc);
+              }
+            } finally {
+              gDb.close();
+            }
+          } catch {
+            // Non-fatal if global DB is unreadable
+          }
         }
       }
 

@@ -314,6 +314,7 @@ test('v2.4 Upgrade: CodeGraph extracts class methods, typed arrows, line_end, .g
 test('v2.4 Upgrade: Embeddings lifecycle (candidate inclusion >120, orphan cleanup, reindexEmbeddings)', async () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-v24-emb-'));
   const prevProvider = process.env.AGYMEM_EMBED_PROVIDER;
+  const prevModel = process.env.AGYMEM_EMBED_MODEL;
   const prevKey = process.env.AGYMEM_EMBED_API_KEY;
   const prevUrl = process.env.AGYMEM_EMBED_BASE_URL;
 
@@ -356,6 +357,7 @@ test('v2.4 Upgrade: Embeddings lifecycle (candidate inclusion >120, orphan clean
       }
 
       process.env.AGYMEM_EMBED_PROVIDER = 'openai';
+      process.env.AGYMEM_EMBED_MODEL = 'test-model';
       process.env.AGYMEM_EMBED_API_KEY = 'test-key';
       process.env.AGYMEM_EMBED_BASE_URL = `http://127.0.0.1:${addr.port}`;
 
@@ -387,6 +389,8 @@ test('v2.4 Upgrade: Embeddings lifecycle (candidate inclusion >120, orphan clean
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevProvider === undefined) delete process.env.AGYMEM_EMBED_PROVIDER;
     else process.env.AGYMEM_EMBED_PROVIDER = prevProvider;
+    if (prevModel === undefined) delete process.env.AGYMEM_EMBED_MODEL;
+    else process.env.AGYMEM_EMBED_MODEL = prevModel;
     if (prevKey === undefined) delete process.env.AGYMEM_EMBED_API_KEY;
     else process.env.AGYMEM_EMBED_API_KEY = prevKey;
     if (prevUrl === undefined) delete process.env.AGYMEM_EMBED_BASE_URL;

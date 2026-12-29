@@ -426,10 +426,11 @@ function stripJsonComments(raw: string): string {
 
 function readTsConfigMerged(
   tscPath: string,
+  workspaceRoot: string,
   visited = new Set<string>(),
 ): { baseUrl?: string; paths?: Record<string, string[]> } {
   const abs = path.resolve(tscPath);
-  if (visited.has(abs) || !fs.existsSync(abs)) return {};
+  if (visited.has(abs) || !fs.existsSync(abs) || !isInsideWorkspace(workspaceRoot, abs)) return {};
   visited.add(abs);
   try {
     const parsed = JSON.parse(stripJsonComments(fs.readFileSync(abs, 'utf8'))) as {
@@ -442,7 +443,9 @@ function readTsConfigMerged(
       if (!extPath.endsWith('.json') && fs.existsSync(`${extPath}.json`)) {
         extPath = `${extPath}.json`;
       }
-      parent = readTsConfigMerged(extPath, visited);
+      if (isInsideWorkspace(workspaceRoot, extPath)) {
+        parent = readTsConfigMerged(extPath, workspaceRoot, visited);
+      }
     }
     return {
       baseUrl: parsed.compilerOptions?.baseUrl ?? parent.baseUrl,
@@ -484,7 +487,7 @@ function loadTsConfigAliases(workspace: string): TsAliasRule[] {
   for (const { dir, scopePrefix } of candidates) {
     const tscPath = path.join(dir, 'tsconfig.json');
     if (!fs.existsSync(tscPath)) continue;
-    const opts = readTsConfigMerged(tscPath);
+    const opts = readTsConfigMerged(tscPath, workspace);
     const baseUrl = normalizeRelPath(opts.baseUrl || '.').replace(/^\.$/, '');
     const pathsMap = opts.paths || {};
     for (const [pattern, targets] of Object.entries(pathsMap)) {

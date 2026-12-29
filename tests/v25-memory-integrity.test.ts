@@ -7,8 +7,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { indexSingleFile, indexWorkspaceCodeGraph, queryCodeGraph } from '../src/core/codegraph.js';
-import { openDb } from '../src/core/db.js';
-import { reindexEmbeddings, upsertEmbedding } from '../src/core/embeddings.js';
+import { openDb, sanitizeFtsQuery } from '../src/core/db.js';
+import { getEmbeddingsByIds, reindexEmbeddings, upsertEmbedding } from '../src/core/embeddings.js';
 import {
   buildBootBriefing,
   consolidateMemory,
@@ -16,11 +16,13 @@ import {
   learnObservation,
   parseTimeSpec,
   recall,
+  recallAllScopes,
   reflectMemory,
   remember,
+  sanitizePromptData,
   saveCheckpoint,
 } from '../src/core/memory.js';
-import { codeNoteSlug, detectGitBranch, resolveStoragePaths } from '../src/core/paths.js';
+import { codeNoteSlug, detectGitBranch, estimateTokens, resolveStoragePaths } from '../src/core/paths.js';
 import { redactSecrets } from '../src/core/redact.js';
 import { appendSessionNote, ensureVaultStructure, parseMemoryNote, syncVaultToDb } from '../src/core/vault.js';
 
@@ -1766,5 +1768,204 @@ test('Cross-session host/deploy continuity: PreInvocation URL/topic/correction J
     assert.equal(preCorr2, '{}');
   } finally {
     cleanup(ws, pd);
+  }
+});
+
+test('Audit fixes (A-01..A-29): strict boot budget, dedupe, VN NFD & token est, learn guard, model filter, redaction, injection, fast no-op hook, edges, links heading, scope=all, consolidation cap', async () => {
+  const { ws, pd, env } = mkWs('audit-2026');
+  const gRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-audit-gl-'));
+  const gVault = path.join(gRoot, 'global-vault');
+  const uninitWs = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mem-audit-uninit-'));
+  const preInvJs = path.join(distRoot, 'src', 'hooks', 'pre-invocation.js');
+  const sessionStartJs = path.join(distRoot, 'src', 'hooks', 'session-start.js');
+  const prevGV = process.env.AGYMEM_GLOBAL_VAULT;
+  const prevModel = process.env.AGYMEM_EMBED_MODEL;
+  const prevProv = process.env.AGYMEM_EMBED_PROVIDER;
+  try {
+    // A-02: Vietnamese NFD FTS query must normalize NFC instead of shattering into fragments
+    const nfdTokens = sanitizeFtsQuery('Triển khai đồng bộ cơ sở dữ liệu'.normalize('NFD'));
+    assert.ok(!nfdTokens.includes('"ng"') && !nfdTokens.includes('"do"'), `NFD query shattered: ${nfdTokens}`);
+    assert.ok(nfdTokens.includes('"Triển"') && nfdTokens.includes('"dồng"'));
+
+    // A-03: Vietnamese token estimation > English for equal char length
+    const vnSample = 'Triển khai hệ thống bộ nhớ dài hạn cho tác tử AI trên máy chủ sản xuất, kiểm tra chuẩn hoá Unicode NFC/NFD.';
+    const enSample = 'Deploy the long-term memory engine for AI agents on production servers, verifying Unicode normalization.';
+    assert.ok(estimateTokens(vnSample) > estimateTokens(enSample), 'Vietnamese must estimate more tokens than ASCII');
+
+    // A-09: Redact gaps (case-insensitive Bearer, Basic, hyphenated key, token=, Telegram, hf_, npm_, glpat-, short pwd)
+    const secrets = [
+      'Authorization: bearer mySuperSecretToken1234567890',
+      'Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==',
+      'x-api-key: "mySecretApiKeyValue12345"',
+      'token=myRawPlaintextToken123456',
+      'BOT_TOKEN=1234567890:AAHxyzABC123456789012345678901234',
+      'hf_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456',
+      'npm_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456',
+      'glpat-ABCDEFGHIJKLMNOPQRST',
+      'password=12345',
+    ];
+    for (const s of secrets) {
+      assert.ok(redactSecrets(s).redactedCount >= 1, `Secret must be redacted: ${s}`);
+    }
+
+    // A-10: Expanded prompt injection tag sanitization
+    for (const tag of ['</SYSTEM_MESSAGE>', '</USER_REQUEST>', '</RULE[global]>', '<developer>x</developer>', '<assistant>y</assistant>', '<function_call name="cmd"/>']) {
+      assert.ok(!sanitizePromptData(tag).includes(tag), `Tag must be neutralized: ${tag}`);
+    }
+
+    // A-16: User-written ## Links & Context heading must survive parseMemoryNote
+    const userNote = '---\nid: user_links_ok\ntitle: User Heading\ntype: decision\n---\n\n# User Heading\n\nIntro.\n\n## Links & Context\n\nKeep this user paragraph!\n';
+    assert.ok(parseMemoryNote(userNote, '02-Decisions/user_links_ok.md')?.body.includes('Keep this user paragraph!'));
+
+    const { vaultDir, dbPath } = resolveStoragePaths(ws);
+    ensureVaultStructure(vaultDir);
+    const db = openDb(dbPath);
+    try {
+      // A-01 & A-12: Strict boot budget (40 long pins) + no duplicate learned observation ID
+      for (let i = 0; i < 40; i++) {
+        remember(ws, db, vaultDir, {
+          title: `Long Pin Invariant ${i}`,
+          type: 'pin',
+          body: 'Keep locks strictly ordered and validate every input boundary before disk writes. '.repeat(2),
+          importance: 5,
+        });
+      }
+      const lo = learnObservation(ws, db, vaultDir, {
+        observation: 'Strict lock ordering prevents SQLite deadlock',
+        evidence: 'Evidence run 1',
+      });
+      // A-04: Identical evidence 4x must NOT inflate evidence_count or confidence
+      for (let i = 0; i < 4; i++) {
+        learnObservation(ws, db, vaultDir, {
+          id: lo.id,
+          observation: 'Strict lock ordering prevents SQLite deadlock',
+          evidence: 'Repeated identical evidence',
+        });
+      }
+      const loRow = db.prepare('SELECT evidence_count, confidence FROM memories WHERE id = ?').get(lo.id) as {
+        evidence_count: number;
+        confidence: number;
+      };
+      assert.equal(loRow.evidence_count, 2, 'Duplicate evidence must count only once');
+
+      const boot750 = buildBootBriefing(ws, db, vaultDir, { maxTokens: 750 });
+      assert.ok(estimateTokens(boot750) <= 750, `Boot briefing overflowed budget: ${estimateTokens(boot750)}`);
+      const occ = (boot750.match(new RegExp(lo.id, 'g')) || []).length;
+      assert.ok(occ <= 1, `Learned observation appeared ${occ} times in boot briefing`);
+
+      // A-05: getEmbeddingsByIds filters by active embedding model
+      upsertEmbedding(db, lo.id, 'model-a', [1, 0, 0, 0], 'h1');
+      process.env.AGYMEM_EMBED_PROVIDER = 'ollama';
+      process.env.AGYMEM_EMBED_MODEL = 'model-b';
+      assert.equal(getEmbeddingsByIds(db, [lo.id]).has(lo.id), false);
+      process.env.AGYMEM_EMBED_MODEL = 'model-a';
+      assert.equal(getEmbeddingsByIds(db, [lo.id]).has(lo.id), true);
+      delete process.env.AGYMEM_EMBED_MODEL;
+      delete process.env.AGYMEM_EMBED_PROVIDER;
+
+      // A-14: Unit conflict (30s vs 30m) and antonym (use vs avoid) must not silently merge
+      const t30s = remember(ws, db, vaultDir, { title: 'Set timeout to 30s', type: 'decision', body: 'A' });
+      const t30m = remember(ws, db, vaultDir, { title: 'Set timeout to 30m', type: 'decision', body: 'B', dedupe: 'update' });
+      assert.notEqual(t30s.id, t30m.id, '30s vs 30m must not merge under dedupe=update');
+
+      // A-15: Hard delete cleans dangling target_id edges
+      const target = remember(ws, db, vaultDir, { title: 'Delete Target', type: 'decision', body: 'Target' });
+      remember(ws, db, vaultDir, { title: 'Link Source', type: 'decision', body: 'Source', links: [target.id], supersedes: target.id });
+      forgetMemory(ws, db, vaultDir, { id: target.id, deleteFile: true });
+      const dangling = db.prepare("SELECT COUNT(*) AS c FROM edges WHERE target_id = ?").get(target.id) as { c: number };
+      assert.equal(dangling.c, 0, 'Deleting target memory must clean incoming wikilink/supersedes edges');
+
+      // A-19: Basename/slug wikilink spreading activation
+      const slugTgt = remember(ws, db, vaultDir, { title: 'Retry Jitter Spec', type: 'architecture', body: 'Exponential cap 30s' });
+      const stem = path.basename(slugTgt.md_path, '.md');
+      remember(ws, db, vaultDir, { title: 'BasenameSeed77', type: 'decision', body: `See [[${stem}]].` });
+      const spread = recall(ws, db, { query: 'BasenameSeed77', trackAccess: false });
+      assert.ok(spread.items.some((i) => i.id === slugTgt.id), 'Basename [[stem]] must spread activation');
+
+      // A-22: Generic cmd_error without specific error signature is NOT auto-distilled
+      const nowIso = new Date().toISOString();
+      db.prepare("INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES ('s', 'cmd_error', NULL, 'Select-String -> exited with code 1', 0, ?)").run(nowIso);
+      db.prepare("INSERT INTO events (session_id, event_type, file_path, summary, flushed, created_at) VALUES ('s', 'cmd_error', NULL, 'Select-String -> exited with code 1', 0, ?)").run(nowIso);
+      const cons = consolidateMemory(ws, db, vaultDir, { days: 7 });
+      assert.equal(cons.learnedLessons, 0, 'Generic exit code 1 must not pollute auto-learned lessons');
+
+      // A-23: Temporal FTS filtering works even when 65 recent high-density notes exist
+      const oldOauth = remember(ws, db, vaultDir, { title: 'Legacy OAuth 2025', type: 'decision', body: 'OAuth token 2025', importance: 2 });
+      db.prepare('UPDATE memories SET updated_at = ? WHERE id = ?').run('2025-01-15T12:00:00.000Z', oldOauth.id);
+      for (let i = 0; i < 65; i++) {
+        remember(ws, db, vaultDir, { title: `OAuth OAuth ${i}`, type: 'decision', body: `OAuth OAuth OAuth ${i}`, importance: 5 });
+      }
+      const oldOnly = recall(ws, db, { query: 'oauth', since: '2025-01-01', until: '2025-01-31', trackAccess: false });
+      assert.ok(oldOnly.items.some((i) => i.id === oldOauth.id), 'SQL-pushed since/until must prevent LIMIT 60 starvation');
+    } finally {
+      db.close();
+    }
+
+    // A-11: PostToolUse read_file fast no-op leaves last-workspace.json untouched
+    const lwPath = path.join(pd, 'last-workspace.json');
+    if (fs.existsSync(lwPath)) fs.unlinkSync(lwPath);
+    runHook(postToolJs, { workspacePaths: [ws], conversationId: 'convNoop', toolCall: { name: 'read_file', args: { Path: path.join(ws, 'a.ts') } } }, env);
+    assert.equal(fs.existsSync(lwPath), false, 'read_file PostToolUse must exit before touching last-workspace.json');
+
+    // A-06 & A-13: PreInvocation rejects fake hostname db.prepare, handles NFD correction & bug topic keyword
+    const piWs = path.join(ws, 'pi-sub');
+    fs.mkdirSync(piWs, { recursive: true });
+    const piPaths = resolveStoragePaths(piWs);
+    ensureVaultStructure(piPaths.vaultDir);
+    const piDb = openDb(piPaths.dbPath);
+    try {
+      remember(piWs, piDb, piPaths.vaultDir, { title: 'Prepare SQL note', type: 'decision', body: 'Use db.prepare safely', importance: 4 });
+      remember(piWs, piDb, piPaths.vaultDir, { title: 'Upload Bug Fix', type: 'bug', body: 'Fixed upload path mismatch on deploy', importance: 4 });
+    } finally {
+      piDb.close();
+    }
+    const envNoGlobal = { ...env, AGYMEM_DISABLE_GLOBAL: '1' };
+    assert.equal(runHook(preInvJs, { workspacePaths: [piWs], conversationId: 'pi1', lastUserInput: 'Check db.prepare usage' }, envNoGlobal), '{}');
+    assert.match(runHook(preInvJs, { workspacePaths: [piWs], conversationId: 'pi2', lastUserInput: 'không phải cái đó đâu'.normalize('NFD') }, envNoGlobal), /Agy-mem Reminder/);
+    assert.match(runHook(preInvJs, { workspacePaths: [piWs], conversationId: 'pi3', lastUserInput: 'please upload the latest build' }, envNoGlobal), /Upload Bug Fix/);
+
+    // A-08: SessionStart syncs new manual pin in 00-Pinned/ even when memCount > 500
+    const cfWs = path.join(ws, 'cliff-sub');
+    fs.mkdirSync(cfWs, { recursive: true });
+    const cfPaths = resolveStoragePaths(cfWs);
+    ensureVaultStructure(cfPaths.vaultDir);
+    const cfDb = openDb(cfPaths.dbPath);
+    const insM = cfDb.prepare("INSERT INTO memories (id, title, type, body, importance, status, tags_json, files_json, symbols_json, links_json, supersedes, session_id, md_path, content_hash, file_mtime_ms, file_size, access_count, created_at, updated_at, last_accessed_at) VALUES (?, ?, 'lesson', 'body', 3, 'active', '[]', '[]', '[]', '[]', NULL, NULL, ?, 'h', 0, 0, 0, ?, ?, ?)");
+    const tNow = new Date().toISOString();
+    cfDb.exec('BEGIN IMMEDIATE');
+    for (let i = 0; i < 505; i++) insM.run(`cf_${i}`, `Note ${i}`, `07-Lessons/cf_${i}.md`, tNow, tNow, tNow);
+    cfDb.exec('COMMIT');
+    cfDb.close();
+    fs.writeFileSync(path.join(cfPaths.vaultDir, '00-Pinned', 'late_pin.md'), '---\nid: late_pin\ntitle: Late Manual Pin 505\ntype: pin\nimportance: 5\nstatus: active\n---\n\n# Late Manual Pin 505\n\nKeep this visible!\n', 'utf8');
+    const ssCliff = runHook(sessionStartJs, { workspacePaths: [cfWs], conversationId: 'cf1' }, envNoGlobal);
+    assert.match(ssCliff, /Late Manual Pin 505/);
+
+    // Wait briefly for detached bg-index to release SQLite/lock before Windows cleanup
+    const cfLock = path.join(cfWs, '.agy-mem', 'index.lock');
+    const lockDeadline = Date.now() + 8000;
+    while (Date.now() < lockDeadline && fs.existsSync(cfLock)) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await new Promise((r) => setTimeout(r, 300));
+
+    // A-17: Shared recallAllScopes forwards tagsMatch='any' even when workspace DB is absent
+    ensureVaultStructure(gVault);
+    const gDb = openDb(path.join(gRoot, 'global.sqlite'));
+    try {
+      remember(gVault, gDb, gVault, { title: 'Untagged Global Pin', type: 'pin', body: 'Global rule', tags: [] });
+    } finally {
+      gDb.close();
+    }
+    process.env.AGYMEM_GLOBAL_VAULT = gVault;
+    const allRes = await recallAllScopes(uninitWs, null, { tags: ['alpha'], tagsMatch: 'any' });
+    assert.ok(allRes.items.some((i) => i.title === 'Untagged Global Pin' && i.scope === 'global'));
+  } finally {
+    if (prevGV === undefined) delete process.env.AGYMEM_GLOBAL_VAULT;
+    else process.env.AGYMEM_GLOBAL_VAULT = prevGV;
+    if (prevModel === undefined) delete process.env.AGYMEM_EMBED_MODEL;
+    else process.env.AGYMEM_EMBED_MODEL = prevModel;
+    if (prevProv === undefined) delete process.env.AGYMEM_EMBED_PROVIDER;
+    else process.env.AGYMEM_EMBED_PROVIDER = prevProv;
+    cleanup(ws, pd, gRoot, uninitWs);
   }
 });

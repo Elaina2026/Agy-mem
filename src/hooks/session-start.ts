@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from '../core/db.js';
 import { buildBootBriefing } from '../core/memory.js';
-import { rememberLastWorkspace, resolveStoragePaths } from '../core/paths.js';
-import { ensureVaultStructure, syncVaultToDb } from '../core/vault.js';
+import { normalizeRelPath, rememberLastWorkspace, resolveStoragePaths } from '../core/paths.js';
+import { ensureVaultStructure, parseMemoryNote, sha256, syncVaultToDb, upsertMemoryInDb } from '../core/vault.js';
 import {
   appendHookDebugLog,
   HookBasePayload,
@@ -34,6 +36,35 @@ function main(): void {
       const memCount = (db.prepare('SELECT COUNT(*) AS c FROM memories').get() as { c: number }).c;
       if (memCount <= 500) {
         syncVaultToDb(vaultDir, db);
+      } else {
+        // Always sync 00-Pinned/ quickly so new manual Obsidian invariants are never hidden past 500 notes
+        const pinDir = path.join(vaultDir, '00-Pinned');
+        if (fs.existsSync(pinDir)) {
+          const pinEntries = fs.readdirSync(pinDir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.md'));
+          for (const entry of pinEntries.slice(0, 60)) {
+            const abs = path.join(pinDir, entry.name);
+            const rel = normalizeRelPath(path.join('00-Pinned', entry.name));
+            try {
+              const st = fs.statSync(abs);
+              const mtimeMs = Math.trunc(st.mtimeMs);
+              const existing = db.prepare('SELECT id, file_mtime_ms, file_size, content_hash FROM memories WHERE md_path = ?').get(rel) as
+                | { id: string; file_mtime_ms: number; file_size: number; content_hash: string }
+                | undefined;
+              if (existing && existing.file_mtime_ms === mtimeMs && existing.file_size === st.size) continue;
+              const content = fs.readFileSync(abs, 'utf8');
+              const hash = sha256(content);
+              if (existing && existing.content_hash === hash) continue;
+              const parsed = parseMemoryNote(content, rel);
+              if (parsed) {
+                parsed.file_mtime_ms = mtimeMs;
+                parsed.file_size = st.size;
+                upsertMemoryInDb(db, parsed);
+              }
+            } catch {
+              // Non-fatal per-pin read error
+            }
+          }
+        }
       }
       const goal =
         typeof payload.lastUserInput === 'string' && payload.lastUserInput.trim()

@@ -5,62 +5,81 @@ import { DatabaseSync } from 'node:sqlite';
 const SCHEMA_VERSION = 3;
 
 export function foldFtsText(text: string): string {
-  return text.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+  return text.normalize('NFC').replace(/đ/g, 'd').replace(/Đ/g, 'D');
+}
+
+function safeParseJsonArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
 }
 
 export function openDb(dbPath: string): DatabaseSync {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-  const uvRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
-  const userVersion = uvRow?.user_version ?? 0;
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+    const uvRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+    const userVersion = uvRow?.user_version ?? 0;
 
-  if (userVersion >= SCHEMA_VERSION) {
-    const jmRow = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
-    if (jmRow?.journal_mode?.toLowerCase() !== 'wal') {
-      db.exec('PRAGMA journal_mode = WAL;');
+    if (userVersion >= SCHEMA_VERSION) {
+      const jmRow = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
+      if (jmRow?.journal_mode?.toLowerCase() !== 'wal') {
+        db.exec('PRAGMA journal_mode = WAL;');
+      }
+      return db;
     }
-    return db;
-  }
 
-  db.exec('PRAGMA journal_mode = WAL;');
-  initSchema(db);
+    db.exec('PRAGMA journal_mode = WAL;');
+    initSchema(db);
 
-  if (userVersion < 2) {
-    const hasMemories = Boolean(db.prepare('SELECT 1 FROM memories LIMIT 1').get());
-    if (hasMemories) {
-      db.exec('DELETE FROM memories_fts;');
-      const rows = db
-        .prepare('SELECT id, title, body, tags_json, files_json, symbols_json FROM memories')
-        .all() as Array<{
-          id: string;
-          title: string;
-          body: string;
-          tags_json: string;
-          files_json: string;
-          symbols_json: string;
-        }>;
-      const insFts = db.prepare(
-        'INSERT INTO memories_fts (id, title, body, tags, files, symbols) VALUES (?, ?, ?, ?, ?, ?)',
-      );
-      for (const r of rows) {
-        const tags = (JSON.parse(r.tags_json || '[]') as string[]).join(' ');
-        const files = (JSON.parse(r.files_json || '[]') as string[]).join(' ');
-        const symbols = (JSON.parse(r.symbols_json || '[]') as string[]).join(' ');
-        insFts.run(
-          r.id,
-          foldFtsText(r.title),
-          foldFtsText(r.body),
-          foldFtsText(tags),
-          foldFtsText(files),
-          foldFtsText(symbols),
+    if (userVersion < 2) {
+      const hasMemories = Boolean(db.prepare('SELECT 1 FROM memories LIMIT 1').get());
+      if (hasMemories) {
+        db.exec('DELETE FROM memories_fts;');
+        const rows = db
+          .prepare('SELECT id, title, body, tags_json, files_json, symbols_json FROM memories')
+          .all() as Array<{
+            id: string;
+            title: string;
+            body: string;
+            tags_json: string;
+            files_json: string;
+            symbols_json: string;
+          }>;
+        const insFts = db.prepare(
+          'INSERT INTO memories_fts (id, title, body, tags, files, symbols) VALUES (?, ?, ?, ?, ?, ?)',
         );
+        for (const r of rows) {
+          const tags = safeParseJsonArray(r.tags_json).join(' ');
+          const files = safeParseJsonArray(r.files_json).join(' ');
+          const symbols = safeParseJsonArray(r.symbols_json).join(' ');
+          insFts.run(
+            r.id,
+            foldFtsText(r.title),
+            foldFtsText(r.body),
+            foldFtsText(tags),
+            foldFtsText(files),
+            foldFtsText(symbols),
+          );
+        }
       }
     }
-  }
 
-  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
-  return db;
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // ignore close error on failed init
+    }
+    throw err;
+  }
 }
 
 export function initSchema(db: DatabaseSync): void {
@@ -228,7 +247,7 @@ export function pruneOldEvents(db: DatabaseSync, retentionDays = 30): number {
 export function sanitizeFtsQuery(raw: string): string {
   if (!raw) return '';
   const cleaned = foldFtsText(raw)
-    .replace(/[^\p{L}\p{N}_]+/gu, ' ')
+    .replace(/[^\p{L}\p{N}\p{M}_]+/gu, ' ')
     .trim();
   if (!cleaned) return '';
   const allTokens = cleaned.split(/\s+/).filter(Boolean);

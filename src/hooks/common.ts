@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,7 +41,17 @@ export function appendHookDebugLog(
       const start = Math.max(0, buf.length - KEEP_DEBUG_LOG_BYTES);
       const nl = buf.indexOf(0x0a, start);
       const tail = nl >= 0 && nl + 1 < buf.length ? buf.subarray(nl + 1) : buf.subarray(start);
-      fs.writeFileSync(logPath, tail);
+      const tmpPath = `${logPath}.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+      try {
+        fs.writeFileSync(tmpPath, tail);
+        fs.renameSync(tmpPath, logPath);
+      } catch {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+      }
     }
     fs.appendFileSync(logPath, JSON.stringify(entry) + '\n', 'utf8');
   } catch {
