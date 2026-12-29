@@ -20,7 +20,7 @@ import {
   saveCheckpoint,
 } from '../src/core/memory.js';
 import { resolveCliWorkspace, resolveStoragePaths, resolveWorkspace } from '../src/core/paths.js';
-import { ensureVaultStructure, syncVaultToDb } from '../src/core/vault.js';
+import { ensureVaultStructure } from '../src/core/vault.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

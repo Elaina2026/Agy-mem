@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { indexWorkspaceCodeGraph, queryCodeGraph } from '../src/core/codegraph.js';
 import { openDb } from '../src/core/db.js';
-import { cosineSimilarity, stripAccents, upsertEmbedding } from '../src/core/embeddings.js';
+import { cosineSimilarity, stripAccents } from '../src/core/embeddings.js';
 import {
   buildBootBriefing,
   consolidateMemory,
